@@ -26,11 +26,13 @@
       )
     ) {
       tone = 'approved';
-    } else if (['completed', 'paid', 'delivered'].includes(normalized)) {
+    } else if (['completed', 'paid', 'delivered', 'settled'].includes(normalized)) {
       tone = 'completed';
+    } else if (['reserved'].includes(normalized)) {
+      tone = 'reserved';
     } else if (['disputed', 'flagged', 'warning', 'open', 'not_found', 'not found'].includes(normalized)) {
       tone = 'disputed';
-    } else if (['rejected', 'failed', 'error'].includes(normalized)) {
+    } else if (['rejected', 'failed', 'error', 'cancelled'].includes(normalized)) {
       tone = 'rejected';
     }
     return `<span class="status-badge status-badge--${tone}">${escapeHtml(status)}</span>`;
@@ -42,6 +44,8 @@
       confirmed: 'Confirmed',
       verified: 'Verified',
       pending: 'Pending',
+      reserved: 'Reserved',
+      settled: 'Settled',
       failed: 'Failed',
       not_anchored: 'Not Anchored',
       not_found: 'Not Found',
@@ -58,6 +62,36 @@
       proposed: 'Pending',
     };
     return map[val] || String(raw || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  const OBLIGATION_TYPE_LABELS = {
+    invoice_payable: 'Invoice Payable',
+    freight_fee: 'Freight / Logistics Fee',
+    storage_fee: 'Warehouse Storage Fee',
+    quality_adjustment: 'Quality Adjustment',
+    advance_repayment: 'Advance Repayment',
+    other: 'Other Obligation',
+  };
+
+  function formatInr(num, currency = 'INR') {
+    const val = Number(num) || 0;
+    const code = String(currency || 'INR').toUpperCase() === 'USD' ? 'USD' : 'INR';
+    const locale = code === 'INR' ? 'en-IN' : 'en-US';
+    try {
+      return new Intl.NumberFormat(locale, {
+        style: 'currency',
+        currency: code,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(val);
+    } catch {
+      return `${code === 'INR' ? '₹' : '$'}${val.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+  }
+
+  function formatObligationTypeLabel(raw) {
+    const key = String(raw || 'invoice_payable').toLowerCase();
+    return OBLIGATION_TYPE_LABELS[key] || String(raw || 'Other').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
   function shortHash(value, head = 10, tail = 8) {
@@ -278,6 +312,32 @@
       document.body.style.overflow = '';
     }
 
+    function openConfirmModal({ kicker = 'Please Confirm', title, message, meta = '', confirmLabel = 'Confirm', tone = 'sage', onConfirm }) {
+      const btnClass = tone === 'danger' ? 'btn btn-danger-outline' : 'btn btn-sage';
+      openWsModal(
+        kicker,
+        title,
+        `
+          <p class="ws-confirm-message">${escapeHtml(message)}</p>
+          ${meta ? `<div class="ws-confirm-meta">${escapeHtml(meta)}</div>` : ''}
+          <div class="modal-footer">
+            <button type="button" class="btn btn-glass" id="ws-confirm-cancel">Cancel</button>
+            <button type="button" class="${btnClass}" id="ws-confirm-ok">${escapeHtml(confirmLabel)}</button>
+          </div>
+        `,
+        (body) => {
+          const cancelBtn = body.querySelector('#ws-confirm-cancel');
+          const okBtn = body.querySelector('#ws-confirm-ok');
+          cancelBtn.addEventListener('click', closeWsModal);
+          okBtn.addEventListener('click', () => {
+            closeWsModal();
+            if (typeof onConfirm === 'function') onConfirm();
+          });
+          okBtn.focus();
+        }
+      );
+    }
+
     function closeSidebarMobile() {
       if (elements.sidebar) {
         elements.sidebar.classList.remove('is-open');
@@ -333,6 +393,26 @@
       });
     }
 
+    const NAV_ICON_PATHS = {
+      overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>',
+      listings: '<path d="M12 21V9M12 15C8.5 14 6 11 5 7.5C8.5 7.5 11 9.5 12 12.5M12 15C15.5 14 18 11 19 7.5C15.5 7.5 13 9.5 12 12.5" stroke-linecap="round" stroke-linejoin="round"/>',
+      agreements: '<path d="M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 9h6M9 13h6M9 17h4" stroke-linecap="round"/>',
+      invoices: '<path d="M6 3h9l4 4v14l-3-2-3 2-3-2-3 2V3Z" stroke-linejoin="round"/><path d="M9 11h6M9 15h4" stroke-linecap="round"/>',
+      settlement: '<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M3 10h18M7 14h4" stroke-linecap="round"/>',
+      blockchain: '<path d="M12 2l7 4v8l-7 4-7-4V6l7-4Z" stroke-linejoin="round"/><path d="M12 10l7-4M12 10v8M12 10L5 6" stroke-linejoin="round"/>',
+      passport: '<rect x="4" y="3" width="16" height="18" rx="2.5"/><circle cx="12" cy="9.5" r="2.2"/><path d="M8.5 16c.8-1.6 2-2.2 3.5-2.2s2.7.6 3.5 2.2" stroke-linecap="round"/>',
+      'weather-insurance': '<path d="M7 16a4 4 0 0 1 .4-8 5 5 0 0 1 9.6 1.5A3.5 3.5 0 0 1 17.5 16H7Z" stroke-linejoin="round"/><path d="M9 19l-1 2m4-2l-1 2m4-2l-1 2" stroke-linecap="round"/>',
+      transactions: '<path d="M4 17l5-5 4 3 7-8" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 7h4v4" stroke-linecap="round" stroke-linejoin="round"/>',
+      disputes: '<path d="M12 3l8 3v5c0 5-3.4 8.8-8 10-4.6-1.2-8-5-8-10V6l8-3Z" stroke-linejoin="round"/><path d="M12 8v4m0 4h.01" stroke-linecap="round"/>',
+      settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke-linecap="round" stroke-linejoin="round"/>',
+      logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" stroke-linecap="round" stroke-linejoin="round"/>',
+    };
+
+    function navIconSvg(key) {
+      const path = NAV_ICON_PATHS[key] || NAV_ICON_PATHS.overview;
+      return `<svg class="ws-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">${path}</svg>`;
+    }
+
     function renderSidebar() {
       if (!currentUser || !elements.sidebarNav) {
         return;
@@ -349,7 +429,9 @@
             type="button"
             class="ws-nav-item ${currentTab === tabKey ? 'is-active' : ''}"
             data-ws-tab="${escapeHtml(tabKey)}"
+            ${currentTab === tabKey ? 'aria-current="page"' : ''}
           >
+            ${navIconSvg(tabKey)}
             <span>${escapeHtml(NAV_LABELS[tabKey] || tabKey)}</span>
           </button>
         `
@@ -359,6 +441,7 @@
       elements.sidebarNav.innerHTML = `
         ${itemsHtml}
         <button type="button" class="ws-nav-item ws-nav-item--logout" id="ws-sidebar-logout">
+          ${navIconSvg('logout')}
           <span>Logout</span>
         </button>
       `;
@@ -1159,150 +1242,457 @@
       `;
     }
 
+    function getSettlementFeedbackHtml() {
+      const fb = state.settlementFeedback;
+      if (!fb || !fb.message) return '';
+      const toneClass = fb.tone === 'error' ? 'ws-stl-alert--error' : fb.tone === 'info' ? 'ws-stl-alert--info' : 'ws-stl-alert--success';
+      return `
+        <div class="ws-stl-alert ${toneClass}" role="${fb.tone === 'error' ? 'alert' : 'status'}" aria-live="polite">
+          <span>${escapeHtml(fb.message)}</span>
+          <button type="button" class="ws-copy-btn" data-dismiss-stl-feedback aria-label="Dismiss message">&times;</button>
+        </div>
+      `;
+    }
+
+    function getFallbackNettingSnapshot(currency = 'INR') {
+      const activeCurrency = String(currency || 'INR').toUpperCase();
+      const verified = [];
+      let excludedUnverifiedCount = 0;
+      let excludedSettledCount = 0;
+      let excludedReservedCount = 0;
+      let excludedDisputedCount = 0;
+      (state.obligations || []).forEach((o) => {
+        if (String(o.currency || 'INR').toUpperCase() !== activeCurrency) return;
+        const st = String(o.status || 'pending').toLowerCase();
+        if (o.isSettled || st === 'settled' || st === 'completed') { excludedSettledCount += 1; return; }
+        if (st === 'disputed' || st === 'rejected' || st === 'cancelled') { excludedDisputedCount += 1; return; }
+        if (o.reservedBatchId || st === 'reserved') { excludedReservedCount += 1; return; }
+        if (!o.verified && !['verified', 'approved', 'confirmed', 'accepted'].includes(st)) { excludedUnverifiedCount += 1; return; }
+        verified.push(o);
+      });
+      const local = computeNetting(verified);
+      return {
+        currency: activeCurrency,
+        grossAmount: Number(local.grossTotal || 0).toFixed(2),
+        netAmount: Number(local.netTotal || 0).toFixed(2),
+        savingsAmount: Number(local.saved || 0).toFixed(2),
+        savingsPercent: local.grossTotal > 0 ? Math.round((local.saved / local.grossTotal) * 10000) / 100 : 0,
+        netTransferCount: local.netTransfers.length,
+        cyclesCancelled: local.saved > 0 ? 1 : 0,
+        includedCount: verified.length,
+        excludedUnverifiedCount,
+        excludedSettledCount,
+        excludedReservedCount,
+        excludedDisputedCount,
+        participantNetPositions: local.participantRows.map((r) => ({
+          participantId: r.participant,
+          participantName: r.participant,
+          participantRole: '',
+          netAmount: Number(r.net || 0).toFixed(2),
+        })),
+        transfers: local.netTransfers.map((t) => ({
+          from: t.from,
+          fromName: t.from,
+          to: t.to,
+          toName: t.to,
+          amount: Number(t.amount || 0).toFixed(2),
+        })),
+      };
+    }
+
     function renderSmartSettlementWorkspace() {
-      const netting = computeNetting(state.obligations);
-      const pendingBatches = state.settlementBatches.filter((b) => b.status === 'Pending').length;
-      const totalReceivables = netting.participantRows
-        .filter((r) => r.net > 0)
-        .reduce((sum, r) => sum + r.net, 0);
-      const totalPayables = netting.participantRows
-        .filter((r) => r.net < 0)
-        .reduce((sum, r) => sum + Math.abs(r.net), 0);
+      const currency = state.settlementCurrency || 'INR';
+      const statusFilter = state.settlementStatusFilter || 'all';
+      const isPrivileged = currentUser && ['admin', 'financier'].includes(currentUser.role);
+      const calc = state.settlementCalculation && state.settlementCalculation.currency === currency
+        ? state.settlementCalculation
+        : getFallbackNettingSnapshot(currency);
+
+      const grossVal = Number(calc.grossAmount || 0);
+      const netVal = Number(calc.netAmount ?? calc.netTotal ?? 0);
+      const savedVal = Number(calc.savingsAmount || Math.max(0, grossVal - netVal));
+      const savedPct = Number(calc.savingsPercent || (grossVal > 0 ? (savedVal / grossVal) * 100 : 0));
+      const positions = Array.isArray(calc.participantNetPositions) ? calc.participantNetPositions : [];
+      const transfers = Array.isArray(calc.transfers) ? calc.transfers : [];
+      const maxAbsPos = positions.reduce((m, p) => Math.max(m, Math.abs(Number(p.netAmount || 0))), 0) || 1;
+      const pendingBatches = state.settlementBatches.filter((b) =>
+        ['pending', 'proposed'].includes(String(b.status || '').toLowerCase())
+      ).length;
+
+      const participants = Array.isArray(state.settlementParticipants) && state.settlementParticipants.length
+        ? state.settlementParticipants
+        : [];
+      const participantOptionsHtml = participants.length
+        ? participants
+            .map(
+              (u) =>
+                `<option value="${escapeHtml(u.user_id)}">${escapeHtml(u.name)} (${escapeHtml(formatStatusLabel(u.role))})</option>`
+            )
+            .join('')
+        : '<option value="">Loading participants...</option>';
+
+      const filteredObligations = (state.obligations || []).filter((o) => {
+        if (currency !== 'ALL' && String(o.currency || 'INR').toUpperCase() !== currency) return false;
+        if (statusFilter === 'all') return true;
+        return String(o.status || 'pending').toLowerCase() === statusFilter;
+      });
+
+      const excludedTotal =
+        Number(calc.excludedUnverifiedCount || 0) +
+        Number(calc.excludedReservedCount || 0) +
+        Number(calc.excludedSettledCount || 0) +
+        Number(calc.excludedDisputedCount || 0);
+
+      const canCreateBatch = isPrivileged && Number(calc.includedCount || 0) > 0;
+      const defaultDue = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
 
       return `
         <div class="ws-welcome-banner glass-panel">
           <div>
-            <p class="ws-kicker">Proposed Calculation &amp; Approval Workflow</p>
+            <p class="ws-kicker">Verified Circular Netting &amp; Approval Workflow</p>
             <h2 class="ws-heading">Smart Settlement &amp; Circular Netting Engine</h2>
-            <p class="ws-subtext">Demonstrates multilateral netting across agricultural trade obligations · No real bank transfers occur</p>
+            <p class="ws-subtext">Multilateral netting across verified, unsettled, unreserved obligations · Prototype calculation only — no real bank transfers occur</p>
+          </div>
+          <div class="ws-stl-header-actions">
+            <label class="ws-stl-currency-pill" for="ws-stl-currency-select">
+              <span>Currency</span>
+              <select id="ws-stl-currency-select" class="form-input form-select ws-input-sm">
+                <option value="INR" ${currency === 'INR' ? 'selected' : ''}>INR (₹)</option>
+                <option value="USD" ${currency === 'USD' ? 'selected' : ''}>USD ($)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-glass btn-sm" id="ws-stl-recalc-btn">
+              ${state.settlementLoading ? 'Calculating...' : 'Recalculate Netting'}
+            </button>
+            ${
+              isPrivileged
+                ? `<button type="button" class="btn btn-sage btn-sm" id="ws-stl-create-batch-btn" ${canCreateBatch ? '' : 'disabled'}>
+                    Create Settlement Batch
+                  </button>`
+                : ''
+            }
           </div>
         </div>
 
+        ${getSettlementFeedbackHtml()}
+
         <div class="ws-kpi-grid">
           <article class="glass-card ws-kpi-card">
-            <span class="ws-kpi-label">Total Receivables (Net)</span>
-            <strong class="ws-kpi-value tabular-nums">${formatCurrency(totalReceivables)}</strong>
-          </article>
-          <article class="glass-card ws-kpi-card">
-            <span class="ws-kpi-label">Total Payables (Net)</span>
-            <strong class="ws-kpi-value tabular-nums">${formatCurrency(totalPayables)}</strong>
-          </article>
-          <article class="glass-card ws-kpi-card">
-            <span class="ws-kpi-label">Pending Settlement Batches</span>
-            <strong class="ws-kpi-value tabular-nums">${pendingBatches}</strong>
+            <span class="ws-kpi-label">Gross Verified Obligations</span>
+            <strong class="ws-kpi-value tabular-nums">${formatInr(grossVal, currency)}</strong>
+            <span class="ws-kpi-meta">${Number(calc.includedCount || 0)} eligible obligation${Number(calc.includedCount || 0) === 1 ? '' : 's'} included</span>
           </article>
           <article class="glass-card ws-kpi-card">
             <span class="ws-kpi-label">Proposed Net Settlement</span>
-            <strong class="ws-kpi-value tabular-nums">${formatCurrency(netting.netTotal)}</strong>
+            <strong class="ws-kpi-value tabular-nums">${formatInr(netVal, currency)}</strong>
+            <span class="ws-kpi-meta">${transfers.length} net transfer${transfers.length === 1 ? '' : 's'} proposed</span>
+          </article>
+          <article class="glass-card ws-kpi-card ws-kpi-card--gold">
+            <span class="ws-kpi-label">Circular Liquidity Saved</span>
+            <strong class="ws-kpi-value tabular-nums">${formatInr(savedVal, currency)}</strong>
+            <span class="ws-kpi-meta">${savedPct.toFixed(1)}% offset · ${Number(calc.cyclesCancelled || 0)} cycle${Number(calc.cyclesCancelled || 0) === 1 ? '' : 's'} cancelled</span>
+          </article>
+          <article class="glass-card ws-kpi-card">
+            <span class="ws-kpi-label">Excluded &amp; Open Batches</span>
+            <strong class="ws-kpi-value tabular-nums">${excludedTotal} / ${pendingBatches}</strong>
+            <span class="ws-kpi-meta">${Number(calc.excludedUnverifiedCount || 0)} pending · ${Number(calc.excludedReservedCount || 0)} reserved · ${Number(calc.excludedSettledCount || 0)} settled</span>
           </article>
         </div>
 
-        <div class="ws-two-col">
+        <div class="ws-stl-grid">
           <section class="glass-panel ws-section-card">
             <div class="ws-card-header">
               <div>
-                <h3 class="ws-card-title">Financial Obligations Table</h3>
-                <p class="ws-card-subtitle">Circular obligations across Buyer, Farmer, Transporter &amp; Warehouse</p>
+                <h3 class="ws-card-title">Add Financial Obligation</h3>
+                <p class="ws-card-subtitle">Saved directly to the backend database with participant, amount, and duplicate validation</p>
               </div>
             </div>
-            <div class="ws-table-wrap">
-              <table class="ws-table">
-                <thead>
-                  <tr>
-                    <th>Participant A (Owes)</th>
-                    <th>Participant B (Receives)</th>
-                    <th class="num">Amount</th>
-                    <th>Reference</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${state.obligations
-                    .map(
-                      (o) => `
-                    <tr>
-                      <td><strong>${escapeHtml(o.from)}</strong></td>
-                      <td>${escapeHtml(o.to)}</td>
-                      <td class="num tabular-nums">${formatCurrency(o.amount)}</td>
-                      <td class="tabular-nums">${escapeHtml(o.ref)}</td>
-                      <td>${statusBadge(o.status)}</td>
-                    </tr>
-                  `
-                    )
-                    .join('')}
-                </tbody>
-              </table>
-            </div>
+
+            <form class="ws-stl-form" id="ws-add-obligation-form" novalidate>
+              <div class="ws-stl-form-row">
+                <div class="form-field">
+                  <label for="obl-debtor" class="form-label">Debtor (Owes Payment)</label>
+                  <select id="obl-debtor" name="debtorId" class="form-input form-select ws-input-sm" required>
+                    <option value="">Select debtor participant...</option>
+                    ${participantOptionsHtml}
+                  </select>
+                  <p class="field-error" id="obl-err-debtor" role="alert" hidden></p>
+                </div>
+
+                <div class="form-field">
+                  <label for="obl-creditor" class="form-label">Creditor (Receives Payment)</label>
+                  <select id="obl-creditor" name="creditorId" class="form-input form-select ws-input-sm" required>
+                    <option value="">Select creditor participant...</option>
+                    ${participantOptionsHtml}
+                  </select>
+                  <p class="field-error" id="obl-err-creditor" role="alert" hidden></p>
+                </div>
+              </div>
+
+              <div class="ws-stl-form-row">
+                <div class="form-field">
+                  <label for="obl-type" class="form-label">Obligation Type</label>
+                  <select id="obl-type" name="obligationType" class="form-input form-select ws-input-sm" required>
+                    ${Object.entries(OBLIGATION_TYPE_LABELS)
+                      .map(([val, label]) => `<option value="${escapeHtml(val)}">${escapeHtml(label)}</option>`)
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label for="obl-currency" class="form-label">Currency</label>
+                  <select id="obl-currency" name="currency" class="form-input form-select ws-input-sm" required>
+                    <option value="INR" ${currency === 'INR' ? 'selected' : ''}>INR — Indian Rupee (₹)</option>
+                    <option value="USD" ${currency === 'USD' ? 'selected' : ''}>USD — US Dollar ($)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="ws-stl-form-row">
+                <div class="form-field">
+                  <div class="ws-stl-label-row">
+                    <label for="obl-amount" class="form-label">Amount</label>
+                    <span class="ws-stl-inr-preview tabular-nums" id="obl-amount-preview">${formatInr(0, currency)}</span>
+                  </div>
+                  <input
+                    type="number"
+                    id="obl-amount"
+                    name="amount"
+                    class="form-input ws-input-sm tabular-nums"
+                    placeholder="e.g. 25000.00"
+                    min="0.01"
+                    max="1000000000"
+                    step="0.01"
+                    required
+                  />
+                  <p class="field-error" id="obl-err-amount" role="alert" hidden></p>
+                </div>
+
+                <div class="form-field">
+                  <label for="obl-due-date" class="form-label">Due Date</label>
+                  <input
+                    type="date"
+                    id="obl-due-date"
+                    name="dueDate"
+                    class="form-input ws-input-sm tabular-nums"
+                    value="${escapeHtml(defaultDue)}"
+                  />
+                  <p class="field-error" id="obl-err-due" role="alert" hidden></p>
+                </div>
+              </div>
+
+              <div class="ws-stl-form-row">
+                <div class="form-field">
+                  <label for="obl-ref" class="form-label">Reference Code (Optional)</label>
+                  <input
+                    type="text"
+                    id="obl-ref"
+                    name="referenceCode"
+                    class="form-input ws-input-sm"
+                    placeholder="e.g. INV-2026-042"
+                    maxlength="80"
+                  />
+                </div>
+                <div class="form-field">
+                  <label for="obl-notes" class="form-label">Notes (Optional)</label>
+                  <input
+                    type="text"
+                    id="obl-notes"
+                    name="notes"
+                    class="form-input ws-input-sm"
+                    placeholder="Lot, freight leg, or trade memo"
+                    maxlength="300"
+                  />
+                </div>
+              </div>
+
+              ${
+                isPrivileged
+                  ? `
+                <label class="ws-inline-check ws-stl-verify-toggle">
+                  <input type="checkbox" id="obl-auto-verify" checked />
+                  <span>Verify immediately for circular netting (Admin / Financier privilege)</span>
+                </label>
+              `
+                  : `<p class="ws-stl-hint">New obligations are submitted as <strong>Pending</strong> until verified by an Admin or Financier before entering netting.</p>`
+              }
+
+              <div class="ws-stl-form-actions">
+                <button type="submit" class="btn btn-sage btn-sm" id="obl-submit-btn">
+                  Save Financial Obligation
+                </button>
+                <span class="ws-stl-hint-inline">No real funds move when recording an obligation.</span>
+              </div>
+            </form>
           </section>
 
           <section class="glass-panel ws-section-card">
             <div class="ws-card-header">
               <div>
-                <h3 class="ws-card-title">Smart Netting Calculator</h3>
-                <p class="ws-card-subtitle">Add a sample obligation to recalculate gross vs proposed net settlement</p>
+                <h3 class="ws-card-title">Net Position &amp; Circular Offset</h3>
+                <p class="ws-card-subtitle">Computed from verified, unsettled, and unreserved ${escapeHtml(currency)} obligations</p>
               </div>
             </div>
-
-            <form class="ws-netting-form" id="ws-add-obligation-form">
-              <input type="text" id="obl-from" class="form-input ws-input-sm" placeholder="Participant A (Payer)" required />
-              <input type="text" id="obl-to" class="form-input ws-input-sm" placeholder="Participant B (Payee)" required />
-              <input type="number" id="obl-amount" class="form-input ws-input-sm" placeholder="Amount ($)" min="1" required />
-              <button type="submit" class="btn btn-sage btn-sm">Add &amp; Net</button>
-            </form>
 
             <div class="ws-netting-summary">
               <div class="ws-netting-stat">
-                <span>Gross Obligations</span>
-                <strong class="tabular-nums">${formatCurrency(netting.grossTotal)}</strong>
+                <span>Gross Verified</span>
+                <strong class="tabular-nums">${formatInr(grossVal, currency)}</strong>
               </div>
               <div class="ws-netting-stat">
-                <span>Proposed Net Settlement</span>
-                <strong class="tabular-nums">${formatCurrency(netting.netTotal)}</strong>
+                <span>Net Settlement</span>
+                <strong class="tabular-nums">${formatInr(netVal, currency)}</strong>
               </div>
               <div class="ws-netting-stat ws-netting-stat--accent">
-                <span>Liquidity Offset Saved</span>
-                <strong class="tabular-nums">${formatCurrency(netting.saved)}</strong>
+                <span>Offset Saved (${savedPct.toFixed(1)}%)</span>
+                <strong class="tabular-nums">${formatInr(savedVal, currency)}</strong>
               </div>
             </div>
 
-            <h4 class="ws-mini-heading">Net Position After Multilateral Netting</h4>
-            <div class="ws-net-positions">
-              ${netting.participantRows
-                .map((row) => {
-                  const isCreditor = row.net >= 0;
-                  return `
-                  <div class="ws-net-row">
-                    <span>${escapeHtml(row.participant)}</span>
-                    <strong class="tabular-nums ${isCreditor ? 'text-sage' : 'text-amber'}">
-                      ${isCreditor ? 'Receives ' : 'Owes '}${formatCurrency(Math.abs(row.net))}
-                    </strong>
-                  </div>
-                `;
-                })
-                .join('')}
+            <h4 class="ws-mini-heading">Participant Net Positions (Receivable vs Payable)</h4>
+            <div class="ws-stl-bars">
+              ${
+                positions.length
+                  ? positions
+                      .slice()
+                      .sort((a, b) => Number(b.netAmount || 0) - Number(a.netAmount || 0))
+                      .map((row) => {
+                        const net = Number(row.netAmount || 0);
+                        const isCreditor = net > 0;
+                        const isZero = Math.abs(net) < 0.01;
+                        const widthPct = Math.max(4, Math.round((Math.abs(net) / maxAbsPos) * 100));
+                        return `
+                          <div class="ws-stl-bar-row">
+                            <div class="ws-stl-bar-meta">
+                              <span class="ws-stl-bar-name">
+                                <strong>${escapeHtml(row.participantName || row.participantId)}</strong>
+                                ${row.participantRole ? `<small>${escapeHtml(formatStatusLabel(row.participantRole))}</small>` : ''}
+                              </span>
+                              <strong class="tabular-nums ${isZero ? 'text-muted' : isCreditor ? 'text-sage' : 'text-amber'}">
+                                ${isZero ? 'Balanced ' : isCreditor ? 'Receives +' : 'Pays −'}${formatInr(Math.abs(net), currency)}
+                              </strong>
+                            </div>
+                            <div class="ws-stl-bar-track" aria-hidden="true">
+                              <div class="ws-stl-bar-half ws-stl-bar-half--left">
+                                ${!isCreditor && !isZero ? `<span class="ws-stl-bar-fill ws-stl-bar-fill--pay" style="width:${widthPct}%"></span>` : ''}
+                              </div>
+                              <span class="ws-stl-bar-axis"></span>
+                              <div class="ws-stl-bar-half ws-stl-bar-half--right">
+                                ${isCreditor && !isZero ? `<span class="ws-stl-bar-fill ws-stl-bar-fill--receive" style="width:${widthPct}%"></span>` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join('')
+                  : '<div class="ws-empty-state"><p>No verified, unreserved obligations yet. Verify pending obligations or add a new one to compute net positions.</p></div>'
+              }
             </div>
 
-            <h4 class="ws-mini-heading">Proposed Net Settlement Transfers</h4>
+            <h4 class="ws-mini-heading">Proposed Net Settlement Transfers (${transfers.length})</h4>
             <div class="ws-net-transfers">
-              ${netting.netTransfers
-                .map(
-                  (t) => `
-                <div class="ws-transfer-chip">
-                  <span>${escapeHtml(t.from)} &rarr; ${escapeHtml(t.to)}</span>
-                  <strong class="tabular-nums">${formatCurrency(t.amount)}</strong>
-                </div>
-              `
-                )
-                .join('')}
+              ${
+                transfers.length
+                  ? transfers
+                      .map(
+                        (t) => `
+                          <div class="ws-transfer-chip">
+                            <span><strong>${escapeHtml(t.fromName || t.from)}</strong> &rarr; <strong>${escapeHtml(t.toName || t.to)}</strong></span>
+                            <strong class="tabular-nums">${formatInr(Number(t.amount || 0), currency)}</strong>
+                          </div>
+                        `
+                      )
+                      .join('')
+                  : '<div class="ws-empty-state"><p>No net transfers required right now.</p></div>'
+              }
             </div>
           </section>
         </div>
 
         <section class="glass-panel ws-section-card">
+          <div class="ws-card-header ws-stl-table-header">
+            <div>
+              <h3 class="ws-card-title">Financial Obligations Ledger</h3>
+              <p class="ws-card-subtitle">Only <strong>Verified</strong>, unsettled, and unreserved obligations are included in netting calculations</p>
+            </div>
+            <div class="ws-stl-filter-row">
+              <label for="ws-obl-status-filter" class="sr-only">Filter obligations by status</label>
+              <select id="ws-obl-status-filter" class="form-input form-select ws-input-sm">
+                <option value="all" ${statusFilter === 'all' ? 'selected' : ''}>All Statuses</option>
+                <option value="pending" ${statusFilter === 'pending' ? 'selected' : ''}>Pending</option>
+                <option value="verified" ${statusFilter === 'verified' ? 'selected' : ''}>Verified</option>
+                <option value="reserved" ${statusFilter === 'reserved' ? 'selected' : ''}>Reserved</option>
+                <option value="settled" ${statusFilter === 'settled' ? 'selected' : ''}>Settled</option>
+              </select>
+            </div>
+          </div>
+          <div class="ws-table-wrap">
+            <table class="ws-table">
+              <thead>
+                <tr>
+                  <th>ID / Ref</th>
+                  <th>Debtor &rarr; Creditor</th>
+                  <th>Type</th>
+                  <th>Due Date</th>
+                  <th class="num">Amount</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  filteredObligations.length
+                    ? filteredObligations
+                        .map((o) => {
+                          const st = String(o.status || 'pending').toLowerCase();
+                          const canVerify = isPrivileged && !o.verified && !o.isSettled && !o.reservedBatchId && st === 'pending';
+                          return `
+                            <tr>
+                              <td class="tabular-nums">
+                                <strong>${escapeHtml(o.id)}</strong>
+                                <div class="ws-cell-sub">${escapeHtml(o.ref || '—')}</div>
+                              </td>
+                              <td>
+                                <strong>${escapeHtml(o.from)}</strong>
+                                <span class="ws-stl-arrow">&rarr;</span>
+                                ${escapeHtml(o.to)}
+                              </td>
+                              <td><span class="ws-stl-type-tag">${escapeHtml(formatObligationTypeLabel(o.type))}</span></td>
+                              <td class="tabular-nums">${escapeHtml(o.dueDate || '—')}</td>
+                              <td class="num tabular-nums"><strong>${formatInr(o.amount, o.currency || 'INR')}</strong></td>
+                              <td>
+                                ${statusBadge(o.status)}
+                                ${o.reservedBatchId ? `<div class="ws-cell-sub tabular-nums">Batch SET-${escapeHtml(o.reservedBatchId)}</div>` : ''}
+                              </td>
+                              <td>
+                                ${
+                                  canVerify
+                                    ? `<button type="button" class="btn btn-sage btn-xs" data-verify-obligation="${escapeHtml(o.dbId || o.id)}">Verify</button>`
+                                    : o.reservedBatchId
+                                      ? `<span class="ws-cell-sub">Locked in batch</span>`
+                                      : o.isSettled
+                                        ? `<span class="ws-cell-sub">Closed</span>`
+                                        : o.verified
+                                          ? `<span class="ws-cell-sub text-sage">Eligible</span>`
+                                          : `<span class="ws-cell-sub">Awaiting review</span>`
+                                }
+                              </td>
+                            </tr>
+                          `;
+                        })
+                        .join('')
+                    : `<tr><td colspan="7"><div class="ws-empty-state"><p>No ${escapeHtml(currency)} obligations match the selected filter.</p></div></td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="glass-panel ws-section-card">
           <div class="ws-card-header">
             <div>
               <h3 class="ws-card-title">Settlement Batches (Prototype Workflow)</h3>
-              <p class="ws-card-subtitle">Record settlement approval and milestone completion attestations on-chain; no real funds or tokens are transferred</p>
+              <p class="ws-card-subtitle">Creating a batch locks included verified obligations so they cannot be double-counted. Approvals &amp; completions record blockchain attestations only; no real funds or tokens are transferred.</p>
             </div>
           </div>
           <div class="ws-table-wrap">
@@ -1313,38 +1703,46 @@
                   <th>Participants</th>
                   <th class="num">Gross</th>
                   <th class="num">Proposed Net</th>
+                  <th class="num">Saved</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                ${state.settlementBatches
-                  .map((b) => {
-                    const st = String(b.status || 'Pending').toLowerCase();
-                    const isApproved = st === 'approved';
-                    const isCompleted = st === 'completed';
-                    return `
-                  <tr>
-                    <td class="tabular-nums"><strong>${escapeHtml(b.id)}</strong></td>
-                    <td>${escapeHtml(b.participants)}</td>
-                    <td class="num tabular-nums">${formatCurrency(b.grossAmount)}</td>
-                    <td class="num tabular-nums"><strong>${formatCurrency(b.netAmount)}</strong></td>
-                    <td>${statusBadge(b.status)}</td>
-                    <td>
-                      <div class="ws-row-actions">
-                        <button type="button" class="btn btn-glass btn-xs" data-review-batch="${escapeHtml(b.id)}">Review Settlement</button>
-                        <button type="button" class="btn btn-sage btn-xs" data-approve-batch="${escapeHtml(b.id)}" ${isApproved || isCompleted ? 'disabled' : ''}>
-                          ${isApproved || isCompleted ? 'Approved' : 'Approve Record'}
-                        </button>
-                        <button type="button" class="btn btn-glass btn-xs" data-complete-batch="${escapeHtml(b.id)}" ${isCompleted ? 'disabled' : ''}>
-                          ${isCompleted ? 'Completed' : 'Complete Milestone'}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                `;
-                  })
-                  .join('')}
+                ${
+                  state.settlementBatches.length
+                    ? state.settlementBatches
+                        .map((b) => {
+                          const st = String(b.status || 'Pending').toLowerCase();
+                          const isApproved = st === 'approved';
+                          const isCompleted = st === 'completed';
+                          const bCurr = b.currency || 'INR';
+                          const saved = Math.max(0, Number(b.savingsAmount ?? (Number(b.grossAmount || 0) - Number(b.netAmount || 0))));
+                          return `
+                            <tr>
+                              <td class="tabular-nums"><strong>${escapeHtml(b.id)}</strong></td>
+                              <td>${escapeHtml(b.participants)}</td>
+                              <td class="num tabular-nums">${formatInr(b.grossAmount, bCurr)}</td>
+                              <td class="num tabular-nums"><strong>${formatInr(b.netAmount, bCurr)}</strong></td>
+                              <td class="num tabular-nums text-sage">${formatInr(saved, bCurr)}</td>
+                              <td>${statusBadge(b.status)}</td>
+                              <td>
+                                <div class="ws-row-actions">
+                                  <button type="button" class="btn btn-glass btn-xs" data-review-batch="${escapeHtml(b.id)}">Review Settlement</button>
+                                  <button type="button" class="btn btn-sage btn-xs" data-approve-batch="${escapeHtml(b.id)}" ${isApproved || isCompleted ? 'disabled' : ''}>
+                                    ${isApproved || isCompleted ? 'Approved' : 'Approve Record'}
+                                  </button>
+                                  <button type="button" class="btn btn-glass btn-xs" data-complete-batch="${escapeHtml(b.id)}" ${isCompleted ? 'disabled' : ''}>
+                                    ${isCompleted ? 'Completed' : 'Complete Milestone'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          `;
+                        })
+                        .join('')
+                    : `<tr><td colspan="7"><div class="ws-empty-state"><p>No settlement batches created yet.</p></div></td></tr>`
+                }
               </tbody>
             </table>
           </div>
@@ -3364,38 +3762,48 @@
       });
 
       root.querySelectorAll('[data-dispute-invoice]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', () => {
           const id = btn.getAttribute('data-dispute-invoice');
           const inv = state.invoices.find((i) => i.id === id);
           if (!inv) return;
-          const api = window.AgriSettleXAPI;
-          if (api && api.getToken()) {
-            btn.disabled = true;
-            btn.textContent = 'Recording...';
-            try {
-              const res = await api.reviewInvoice(inv.dbId || inv.id, { decision: 'disputed' });
+          openConfirmModal({
+            kicker: 'Invoice Dispute',
+            title: `Flag ${inv.id} as Disputed?`,
+            message: 'This pauses settlement review for the invoice and records a dispute event in the audit trail.',
+            meta: `${inv.id} · ${inv.buyer} · ${formatCurrency(inv.amount)}`,
+            confirmLabel: 'Confirm Dispute',
+            tone: 'danger',
+            onConfirm: async () => {
+              const api = window.AgriSettleXAPI;
+              if (api && api.getToken()) {
+                btn.disabled = true;
+                btn.textContent = 'Recording...';
+                try {
+                  const res = await api.reviewInvoice(inv.dbId || inv.id, { decision: 'disputed' });
+                  inv.status = 'Disputed';
+                  inv.buyerAccepted = false;
+                  await refreshBlockchainData();
+                  pushNotification('Dispute Update', `Invoice ${inv.id} disputed.`);
+                  renderMain();
+                  showToast(
+                    res.blockchainEvent?.transactionHash
+                      ? `Invoice ${inv.id} disputed & anchored (${shortHash(res.blockchainEvent.transactionHash)}).`
+                      : `Invoice ${inv.id} disputed (${res.blockchainError || 'blockchain not configured'}).`
+                  );
+                  return;
+                } catch (err) {
+                  showToast(err.message || 'Unable to dispute invoice.');
+                  renderMain();
+                  return;
+                }
+              }
               inv.status = 'Disputed';
               inv.buyerAccepted = false;
-              await refreshBlockchainData();
-              pushNotification('Dispute Update', `Invoice ${inv.id} disputed.`);
+              pushNotification('Dispute Update', `Invoice ${inv.id} marked as Disputed.`);
               renderMain();
-              showToast(
-                res.blockchainEvent?.transactionHash
-                  ? `Invoice ${inv.id} disputed & anchored (${shortHash(res.blockchainEvent.transactionHash)}).`
-                  : `Invoice ${inv.id} disputed (${res.blockchainError || 'blockchain not configured'}).`
-              );
-              return;
-            } catch (err) {
-              showToast(err.message || 'Unable to dispute invoice.');
-              renderMain();
-              return;
-            }
-          }
-          inv.status = 'Disputed';
-          inv.buyerAccepted = false;
-          pushNotification('Dispute Update', `Invoice ${inv.id} marked as Disputed.`);
-          renderMain();
-          showToast(`Invoice ${inv.id} flagged as Disputed.`);
+              showToast(`Invoice ${inv.id} flagged as Disputed.`);
+            },
+          });
         });
       });
 
@@ -3630,28 +4038,232 @@
         });
       });
 
-      // Smart Settlement: Add obligation & Batch review/approve
+      // Smart Settlement: Backend-connected Obligations, Netting & Batches
+      root.querySelectorAll('[data-dismiss-stl-feedback]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.settlementFeedback = null;
+          renderMain();
+        });
+      });
+
+      const currSelect = document.getElementById('ws-stl-currency-select');
+      if (currSelect) {
+        currSelect.addEventListener('change', async () => {
+          state.settlementCurrency = currSelect.value;
+          await refreshSettlementData();
+          renderMain();
+        });
+      }
+
+      const statusFilterEl = document.getElementById('ws-obl-status-filter');
+      if (statusFilterEl) {
+        statusFilterEl.addEventListener('change', () => {
+          state.settlementStatusFilter = statusFilterEl.value;
+          renderMain();
+        });
+      }
+
+      const recalcBtn = document.getElementById('ws-stl-recalc-btn');
+      if (recalcBtn) {
+        recalcBtn.addEventListener('click', async () => {
+          state.settlementLoading = true;
+          renderMain();
+          try {
+            await refreshSettlementData();
+            state.settlementFeedback = {
+              tone: 'info',
+              message: `Circular netting recalculated from verified ${state.settlementCurrency || 'INR'} obligations.`,
+            };
+          } catch (err) {
+            state.settlementFeedback = { tone: 'error', message: err.message || 'Unable to recalculate netting.' };
+          } finally {
+            state.settlementLoading = false;
+            renderMain();
+          }
+        });
+      }
+
+      const oblAmountInput = document.getElementById('obl-amount');
+      const oblCurrencyInput = document.getElementById('obl-currency');
+      const oblPreviewEl = document.getElementById('obl-amount-preview');
+      const updateAmountPreview = () => {
+        if (!oblAmountInput || !oblPreviewEl) return;
+        const val = Number(oblAmountInput.value);
+        const cur = oblCurrencyInput ? oblCurrencyInput.value : state.settlementCurrency || 'INR';
+        oblPreviewEl.textContent = formatInr(Number.isFinite(val) && val > 0 ? val : 0, cur);
+      };
+      if (oblAmountInput) oblAmountInput.addEventListener('input', updateAmountPreview);
+      if (oblCurrencyInput) oblCurrencyInput.addEventListener('change', updateAmountPreview);
+
       const oblForm = document.getElementById('ws-add-obligation-form');
       if (oblForm) {
-        oblForm.addEventListener('submit', (e) => {
+        const setErr = (id, msg) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          el.textContent = msg || '';
+          el.hidden = !msg;
+        };
+        ['obl-debtor', 'obl-creditor', 'obl-amount', 'obl-due-date'].forEach((fid) => {
+          const inp = document.getElementById(fid);
+          if (inp) {
+            inp.addEventListener('input', () => {
+              setErr(fid.replace('obl-', 'obl-err-').replace('due-date', 'due'), '');
+            });
+            inp.addEventListener('change', () => {
+              setErr(fid.replace('obl-', 'obl-err-').replace('due-date', 'due'), '');
+            });
+          }
+        });
+
+        oblForm.addEventListener('submit', async (e) => {
           e.preventDefault();
-          const from = document.getElementById('obl-from').value.trim();
-          const to = document.getElementById('obl-to').value.trim();
-          const amount = Number(document.getElementById('obl-amount').value);
-          if (!from || !to || amount <= 0 || from.toLowerCase() === to.toLowerCase()) {
-            showToast('Enter two distinct participants and a positive amount.');
+          const debtorId = Number(document.getElementById('obl-debtor')?.value || 0);
+          const creditorId = Number(document.getElementById('obl-creditor')?.value || 0);
+          const obligationType = document.getElementById('obl-type')?.value || 'invoice_payable';
+          const currency = document.getElementById('obl-currency')?.value || 'INR';
+          const rawAmount = document.getElementById('obl-amount')?.value || '';
+          const amount = Number(rawAmount);
+          const dueDate = (document.getElementById('obl-due-date')?.value || '').trim();
+          const referenceCode = (document.getElementById('obl-ref')?.value || '').trim();
+          const notes = (document.getElementById('obl-notes')?.value || '').trim();
+          const autoVerify = Boolean(document.getElementById('obl-auto-verify')?.checked);
+
+          setErr('obl-err-debtor', '');
+          setErr('obl-err-creditor', '');
+          setErr('obl-err-amount', '');
+          setErr('obl-err-due', '');
+
+          let hasError = false;
+          if (!debtorId) {
+            setErr('obl-err-debtor', 'Please select a debtor participant.');
+            hasError = true;
+          }
+          if (!creditorId) {
+            setErr('obl-err-creditor', 'Please select a creditor participant.');
+            hasError = true;
+          } else if (debtorId && debtorId === creditorId) {
+            setErr('obl-err-creditor', 'Debtor and creditor must be two different participants.');
+            hasError = true;
+          }
+          if (!rawAmount || !Number.isFinite(amount) || amount <= 0) {
+            setErr('obl-err-amount', 'Enter a valid amount greater than 0.');
+            hasError = true;
+          } else if (!/^\d+(?:\.\d{1,2})?$/.test(String(rawAmount).trim())) {
+            setErr('obl-err-amount', 'Amount may have at most 2 decimal places.');
+            hasError = true;
+          }
+          if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+            setErr('obl-err-due', 'Select a valid due date.');
+            hasError = true;
+          }
+          if (hasError) return;
+
+          const api = window.AgriSettleXAPI;
+          if (!api || !api.getToken()) {
+            state.settlementFeedback = {
+              tone: 'error',
+              message: 'Please sign in to save financial obligations to the database.',
+            };
+            renderMain();
             return;
           }
-          state.obligations.push({
-            id: 'OBL-' + (state.obligations.length + 1),
-            from,
-            to,
-            amount,
-            ref: 'REF-' + (400 + state.obligations.length),
-            status: 'Approved',
+
+          const submitBtn = document.getElementById('obl-submit-btn');
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Saving...';
+          }
+          try {
+            const res = await api.createObligation({
+              debtorId,
+              creditorId,
+              amount,
+              currency,
+              obligationType,
+              dueDate: dueDate || undefined,
+              referenceCode: referenceCode || undefined,
+              notes: notes || undefined,
+              autoVerify,
+            });
+            state.settlementCurrency = currency;
+            await refreshSettlementData();
+            state.settlementFeedback = {
+              tone: 'success',
+              message: res.notice || `Obligation OBL-${res.item?.obligation_id || ''} saved and netting recalculated.`,
+            };
+            pushNotification('Smart Settlement', `Obligation OBL-${res.item?.obligation_id || ''} recorded for ${formatInr(amount, currency)}.`);
+            renderMain();
+            showToast('Financial obligation saved to database.');
+          } catch (err) {
+            state.settlementFeedback = {
+              tone: 'error',
+              message: err.message || 'Unable to save financial obligation.',
+            };
+            renderMain();
+            showToast(err.message || 'Unable to save obligation.');
+          }
+        });
+      }
+
+      root.querySelectorAll('[data-verify-obligation]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const oblId = btn.getAttribute('data-verify-obligation');
+          openConfirmModal({
+            kicker: 'Verify Obligation',
+            title: `Verify Obligation OBL-${String(oblId).replace(/^OBL-/i, '')}?`,
+            message: 'Verified, unsettled, and unreserved obligations are included in the Smart Settlement circular netting calculation.',
+            confirmLabel: 'Verify for Netting',
+            onConfirm: async () => {
+              const api = window.AgriSettleXAPI;
+              if (!api || !api.getToken()) return;
+              try {
+                const res = await api.verifyObligation(oblId);
+                await refreshSettlementData();
+                state.settlementFeedback = { tone: 'success', message: res.notice || 'Obligation verified.' };
+                renderMain();
+                showToast('Obligation verified and netting updated.');
+              } catch (err) {
+                state.settlementFeedback = { tone: 'error', message: err.message || 'Unable to verify obligation.' };
+                renderMain();
+                showToast(err.message || 'Verification failed.');
+              }
+            },
           });
-          renderMain();
-          showToast('Obligation added and multilateral netting recalculated.');
+        });
+      });
+
+      const createBatchBtn = document.getElementById('ws-stl-create-batch-btn');
+      if (createBatchBtn) {
+        createBatchBtn.addEventListener('click', () => {
+          const currency = state.settlementCurrency || 'INR';
+          const calc = state.settlementCalculation || getFallbackNettingSnapshot(currency);
+          openConfirmModal({
+            kicker: 'Create Settlement Batch',
+            title: `Create Netting Batch (${currency})?`,
+            message: 'This reserves all eligible verified, unsettled, and unreserved obligations in a proposed batch so they cannot be double-counted. No real funds or tokens are transferred.',
+            meta: `${calc.includedCount || 0} obligations · Gross: ${formatInr(calc.grossAmount, currency)} · Net: ${formatInr(calc.netAmount ?? calc.netTotal, currency)} · Saved: ${formatInr(calc.savingsAmount, currency)}`,
+            confirmLabel: 'Create Batch',
+            onConfirm: async () => {
+              const api = window.AgriSettleXAPI;
+              if (!api || !api.getToken()) return;
+              try {
+                const res = await api.createSettlementBatch({ currency });
+                await refreshSettlementData();
+                await refreshBlockchainData();
+                state.settlementFeedback = {
+                  tone: 'success',
+                  message: res.notice || `Settlement batch SET-${res.item?.batch_id} created.`,
+                };
+                pushNotification('Settlement Batch', res.notice || `Batch SET-${res.item?.batch_id} created.`);
+                renderMain();
+                showToast(`Settlement batch SET-${res.item?.batch_id} created.`);
+              } catch (err) {
+                state.settlementFeedback = { tone: 'error', message: err.message || 'Unable to create settlement batch.' };
+                renderMain();
+                showToast(err.message || 'Batch creation failed.');
+              }
+            },
+          });
         });
       }
 
@@ -3662,24 +4274,33 @@
           if (!batch) {
             return;
           }
-          const netting = computeNetting(state.obligations);
+          const bCurr = batch.currency || state.settlementCurrency || 'INR';
+          const batchTransfers =
+            Array.isArray(batch.netTransfers) && batch.netTransfers.length
+              ? batch.netTransfers
+              : (state.settlementCalculation?.transfers || []);
           openWsModal(
             'Proposed Net Settlement Review',
             batch.id,
             `
               <p class="modal-description">Participants: <strong>${escapeHtml(batch.participants)}</strong></p>
               <div class="ws-passport-summary">
-                <div><span class="ws-kpi-label">Gross Obligations</span><strong>${formatCurrency(batch.grossAmount)}</strong></div>
-                <div><span class="ws-kpi-label">Proposed Net</span><strong>${formatCurrency(batch.netAmount)}</strong></div>
+                <div><span class="ws-kpi-label">Gross Obligations</span><strong>${formatInr(batch.grossAmount, bCurr)}</strong></div>
+                <div><span class="ws-kpi-label">Proposed Net</span><strong>${formatInr(batch.netAmount, bCurr)}</strong></div>
                 <div><span class="ws-kpi-label">Status</span>${statusBadge(batch.status)}</div>
               </div>
               <p class="ws-card-subtitle">Note: Demonstration calculation only. No live bank settlement or transfer is triggered.</p>
               <div class="ws-net-transfers">
-                ${netting.netTransfers
-                  .map(
-                    (t) => `<div class="ws-transfer-chip"><span>${escapeHtml(t.from)} &rarr; ${escapeHtml(t.to)}</span><strong>${formatCurrency(t.amount)}</strong></div>`
-                  )
-                  .join('')}
+                ${
+                  batchTransfers.length
+                    ? batchTransfers
+                        .map(
+                          (t) =>
+                            `<div class="ws-transfer-chip"><span>${escapeHtml(t.fromName || t.from)} &rarr; ${escapeHtml(t.toName || t.to)}</span><strong>${formatInr(Number(t.amount || 0), bCurr)}</strong></div>`
+                        )
+                        .join('')
+                    : '<p class="ws-card-subtitle">No net transfers stored for this batch.</p>'
+                }
               </div>
               <div class="modal-footer">
                 <button type="button" class="btn btn-glass" id="ws-modal-ok">Close</button>
@@ -3691,70 +4312,94 @@
       });
 
       root.querySelectorAll('[data-approve-batch]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', () => {
           const id = btn.getAttribute('data-approve-batch');
           const batch = state.settlementBatches.find((b) => b.id === id);
           if (!batch) return;
-          const api = window.AgriSettleXAPI;
-          if (api && api.getToken()) {
-            btn.disabled = true;
-            btn.textContent = 'Anchoring...';
-            try {
-              const res = await api.approveSettlementBatch(batch.dbId || batch.id);
+          const bCurr = batch.currency || 'INR';
+          openConfirmModal({
+            kicker: 'Settlement Approval',
+            title: `Approve Batch ${batch.id}?`,
+            message: 'Approving records consensus for this netting batch in the settlement audit log.',
+            meta: `${batch.id} · Net: ${formatInr(batch.netAmount, bCurr)} · Gross: ${formatInr(batch.grossAmount, bCurr)}`,
+            confirmLabel: 'Approve Batch',
+            onConfirm: async () => {
+              const api = window.AgriSettleXAPI;
+              if (api && api.getToken()) {
+                btn.disabled = true;
+                btn.textContent = 'Anchoring...';
+                try {
+                  const res = await api.approveSettlementBatch(batch.dbId || batch.id);
+                  await refreshSettlementData();
+                  await refreshBlockchainData();
+                  state.settlementFeedback = { tone: 'success', message: res.notice || `Settlement batch ${batch.id} approved.` };
+                  pushNotification('Settlement Approval', res.notice || `Settlement batch ${batch.id} approved.`);
+                  renderMain();
+                  showToast(
+                    res.blockchainEvent?.transactionHash
+                      ? `Settlement record approved & anchored (${shortHash(res.blockchainEvent.transactionHash)}). Prototype record only.`
+                      : `${res.notice} (${res.blockchainError || 'blockchain not configured'}).`
+                  );
+                  return;
+                } catch (err) {
+                  state.settlementFeedback = { tone: 'error', message: err.message || 'Unable to approve settlement batch.' };
+                  showToast(err.message || 'Unable to approve settlement batch.');
+                  renderMain();
+                  return;
+                }
+              }
               batch.status = 'Approved';
-              await refreshBlockchainData();
-              pushNotification('Settlement Approval', res.notice || `Settlement batch ${batch.id} approved.`);
+              pushNotification('Settlement Update', `Prototype settlement batch ${batch.id} marked Approved (no funds transferred).`);
               renderMain();
-              showToast(
-                res.blockchainEvent?.transactionHash
-                  ? `Settlement record approved & anchored (${shortHash(res.blockchainEvent.transactionHash)}). Prototype record only.`
-                  : `${res.notice} (${res.blockchainError || 'blockchain not configured'}).`
-              );
-              return;
-            } catch (err) {
-              showToast(err.message || 'Unable to approve settlement batch.');
-              renderMain();
-              return;
-            }
-          }
-          batch.status = 'Approved';
-          pushNotification('Settlement Update', `Prototype settlement batch ${batch.id} marked Approved (no funds transferred).`);
-          renderMain();
-          showToast(`Prototype settlement ${batch.id} approved.`);
+              showToast(`Prototype settlement ${batch.id} approved.`);
+            },
+          });
         });
       });
 
       root.querySelectorAll('[data-complete-batch]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', () => {
           const id = btn.getAttribute('data-complete-batch');
           const batch = state.settlementBatches.find((b) => b.id === id);
           if (!batch) return;
-          const api = window.AgriSettleXAPI;
-          if (api && api.getToken()) {
-            btn.disabled = true;
-            btn.textContent = 'Anchoring...';
-            try {
-              const res = await api.completeSettlementBatch(batch.dbId || batch.id);
+          const bCurr = batch.currency || 'INR';
+          openConfirmModal({
+            kicker: 'Finalize Settlement',
+            title: `Mark ${batch.id} Completed?`,
+            message: 'This marks the settlement batch as completed, marks reserved obligations as settled, and records the final milestone in the audit ledger.',
+            meta: `${batch.id} · Net: ${formatInr(batch.netAmount, bCurr)} · Participants: ${batch.participants}`,
+            confirmLabel: 'Mark Completed',
+            onConfirm: async () => {
+              const api = window.AgriSettleXAPI;
+              if (api && api.getToken()) {
+                btn.disabled = true;
+                btn.textContent = 'Anchoring...';
+                try {
+                  const res = await api.completeSettlementBatch(batch.dbId || batch.id);
+                  await refreshSettlementData();
+                  await refreshBlockchainData();
+                  state.settlementFeedback = { tone: 'success', message: res.notice || `Settlement batch ${batch.id} completed.` };
+                  pushNotification('Settlement Completed', res.notice || `Settlement batch ${batch.id} completed.`);
+                  renderMain();
+                  showToast(
+                    res.blockchainEvent?.transactionHash
+                      ? `Settlement milestone anchored (${shortHash(res.blockchainEvent.transactionHash)}). Prototype record only.`
+                      : `${res.notice} (${res.blockchainError || 'blockchain not configured'}).`
+                  );
+                  return;
+                } catch (err) {
+                  state.settlementFeedback = { tone: 'error', message: err.message || 'Unable to complete settlement batch.' };
+                  showToast(err.message || 'Unable to complete settlement batch.');
+                  renderMain();
+                  return;
+                }
+              }
               batch.status = 'Completed';
-              await refreshBlockchainData();
-              pushNotification('Settlement Completed', res.notice || `Settlement batch ${batch.id} completed.`);
+              pushNotification('Settlement Update', `Prototype settlement batch ${batch.id} marked Completed (no funds transferred).`);
               renderMain();
-              showToast(
-                res.blockchainEvent?.transactionHash
-                  ? `Settlement milestone anchored (${shortHash(res.blockchainEvent.transactionHash)}). Prototype record only.`
-                  : `${res.notice} (${res.blockchainError || 'blockchain not configured'}).`
-              );
-              return;
-            } catch (err) {
-              showToast(err.message || 'Unable to complete settlement batch.');
-              renderMain();
-              return;
-            }
-          }
-          batch.status = 'Completed';
-          pushNotification('Settlement Update', `Prototype settlement batch ${batch.id} marked Completed (no funds transferred).`);
-          renderMain();
-          showToast(`Prototype settlement ${batch.id} completed.`);
+              showToast(`Prototype settlement ${batch.id} completed.`);
+            },
+          });
         });
       });
 
@@ -3921,24 +4566,34 @@
 
       // Dispute Evidence Vault raise & admin resolution
       root.querySelectorAll('[data-resolve-dispute]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', () => {
           const dbId = btn.getAttribute('data-resolve-dispute');
           const api = window.AgriSettleXAPI;
           if (!dbId || !api || !api.getToken()) return;
-          btn.disabled = true;
-          btn.textContent = 'Resolving...';
-          try {
-            const res = await api.resolveDispute(dbId, 'Resolved by administrator');
-            await hydrateWorkspaceFromDatabase();
-            showToast(
-              res.blockchainEvent?.transactionHash
-                ? `Dispute resolved & anchored (${shortHash(res.blockchainEvent.transactionHash)}).`
-                : `Dispute resolved (${res.blockchainError || 'blockchain not configured'}).`
-            );
-          } catch (err) {
-            showToast(err.message || 'Unable to resolve dispute.');
-            renderMain();
-          }
+          const rec = state.disputeVault.find((d) => String(d.dbId) === String(dbId));
+          openConfirmModal({
+            kicker: 'Administrator Action',
+            title: `Resolve Dispute ${rec ? rec.id : ''}?`,
+            message: 'This closes the open dispute record and logs the resolution on the audit ledger.',
+            meta: rec ? `${rec.id} · ${rec.ref} · ${rec.summary}` : `Dispute #${dbId}`,
+            confirmLabel: 'Resolve Dispute',
+            onConfirm: async () => {
+              btn.disabled = true;
+              btn.textContent = 'Resolving...';
+              try {
+                const res = await api.resolveDispute(dbId, 'Resolved by administrator');
+                await hydrateWorkspaceFromDatabase();
+                showToast(
+                  res.blockchainEvent?.transactionHash
+                    ? `Dispute resolved & anchored (${shortHash(res.blockchainEvent.transactionHash)}).`
+                    : `Dispute resolved (${res.blockchainError || 'blockchain not configured'}).`
+                );
+              } catch (err) {
+                showToast(err.message || 'Unable to resolve dispute.');
+                renderMain();
+              }
+            },
+          });
         });
       });
 
@@ -4169,8 +4824,21 @@
       }
 
       document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && elements.modalBackdrop && !elements.modalBackdrop.hidden) {
+        if (e.key !== 'Escape') return;
+        if (elements.modalBackdrop && !elements.modalBackdrop.hidden) {
           closeWsModal();
+          return;
+        }
+        if (elements.notifDrawer && !elements.notifDrawer.hidden) {
+          elements.notifDrawer.hidden = true;
+          return;
+        }
+        if (elements.userDropdown && !elements.userDropdown.hidden) {
+          elements.userDropdown.hidden = true;
+          return;
+        }
+        if (elements.sidebar && elements.sidebar.classList.contains('is-open')) {
+          closeSidebarMobile();
         }
       });
     }
@@ -4187,10 +4855,76 @@
       }
     }
 
+    function mapObligationRow(row) {
+      return {
+        id: `OBL-${row.obligation_id}`,
+        dbId: row.obligation_id,
+        from: row.debtor_name || `User #${row.debtor_id}`,
+        fromId: row.debtor_id,
+        fromRole: row.debtor_role || '',
+        to: row.creditor_name || `User #${row.creditor_id}`,
+        toId: row.creditor_id,
+        toRole: row.creditor_role || '',
+        amount: Number(row.amount || 0),
+        currency: String(row.currency || 'INR').toUpperCase(),
+        type: row.obligation_type || 'invoice_payable',
+        ref: row.reference_code || row.invoice_number || (row.invoice_id ? `INV-${row.invoice_id}` : `OBL-${row.obligation_id}`),
+        dueDate: row.due_date ? String(row.due_date).slice(0, 10) : '',
+        notes: row.notes || '',
+        verified: Boolean(row.verified),
+        isSettled: Boolean(row.is_settled),
+        reservedBatchId: row.reserved_batch_id != null ? Number(row.reserved_batch_id) : null,
+        status: formatStatusLabel(row.status || 'pending'),
+      };
+    }
+
+    function mapBatchRow(row) {
+      const gross = Number(row.gross_amount ?? row.total_amount ?? 0);
+      const net = Number(row.total_amount ?? 0);
+      return {
+        id: `SET-${row.batch_id}`,
+        dbId: row.batch_id,
+        participants: row.participants_summary || (row.creator_name ? `${row.creator_name} & Counterparties` : 'Multilateral Batch'),
+        grossAmount: gross,
+        netAmount: net,
+        savingsAmount: Number(row.savings_amount ?? Math.max(0, gross - net)),
+        currency: String(row.currency || 'INR').toUpperCase(),
+        transferCount: Number(row.transfer_count || (row.net_transfers ? row.net_transfers.length : 0)),
+        netTransfers: Array.isArray(row.net_transfers) ? row.net_transfers : [],
+        status: formatStatusLabel(row.status || 'proposed'),
+        created: row.created_at ? String(row.created_at).slice(0, 10) : '',
+      };
+    }
+
+    async function refreshSettlementData() {
+      const api = window.AgriSettleXAPI;
+      if (!api || !api.getToken()) return;
+      const currency = state.settlementCurrency || 'INR';
+      const [oblJob, batchJob, partJob, calcJob] = await Promise.allSettled([
+        api.obligations(),
+        api.settlementBatches(),
+        typeof api.settlementParticipants === 'function' ? api.settlementParticipants() : Promise.resolve(null),
+        typeof api.calculateNetting === 'function' ? api.calculateNetting({ currency }) : Promise.resolve(null),
+      ]);
+      if (oblJob.status === 'fulfilled' && oblJob.value?.items) {
+        state.obligations = oblJob.value.items.map(mapObligationRow);
+      }
+      if (batchJob.status === 'fulfilled' && batchJob.value?.items) {
+        state.settlementBatches = batchJob.value.items.map(mapBatchRow);
+      }
+      if (partJob.status === 'fulfilled' && partJob.value?.items) {
+        state.settlementParticipants = partJob.value.items;
+      }
+      if (calcJob.status === 'fulfilled' && calcJob.value) {
+        state.settlementCalculation = calcJob.value;
+      }
+    }
+
     async function hydrateWorkspaceFromDatabase() {
       const api = window.AgriSettleXAPI;
       if (!api || !api.getToken()) return;
       const isAdmin = currentUser && currentUser.role === 'admin';
+      const activeCurrency = state.settlementCurrency || 'INR';
       const jobs = await Promise.allSettled([
         api.listings(),
         api.agreements(),
@@ -4202,6 +4936,8 @@
         isAdmin ? api.adminParticipants() : Promise.resolve(null),
         api.blockchainStatus(),
         api.blockchainEvents(),
+        typeof api.settlementParticipants === 'function' ? api.settlementParticipants() : Promise.resolve(null),
+        typeof api.calculateNetting === 'function' ? api.calculateNetting({ currency: activeCurrency }) : Promise.resolve(null),
       ]);
       const value = (index) => (jobs[index].status === 'fulfilled' && jobs[index].value ? jobs[index].value.items || [] : null);
       const listings = value(0);
@@ -4212,11 +4948,18 @@
       const disputes = value(5);
       const obligations = value(6);
       const participants = value(7);
+      const stlParticipants = value(10);
       if (jobs[8].status === 'fulfilled') {
         state.blockchainStatus = jobs[8].value;
       }
       if (jobs[9].status === 'fulfilled') {
         state.blockchainEvents = jobs[9].value.items || [];
+      }
+      if (stlParticipants !== null) {
+        state.settlementParticipants = stlParticipants;
+      }
+      if (jobs[11].status === 'fulfilled' && jobs[11].value) {
+        state.settlementCalculation = jobs[11].value;
       }
 
       if (listings !== null) {
@@ -4325,15 +5068,7 @@
         }));
       }
       if (batches !== null) {
-        state.settlementBatches = batches.map((row) => ({
-          id: `SET-${row.batch_id}`,
-          dbId: row.batch_id,
-          participants: row.creator_name ? `${row.creator_name} & Counterparties` : 'Multilateral Batch',
-          grossAmount: Number(row.total_amount || 0),
-          netAmount: Number(row.total_amount || 0),
-          status: formatStatusLabel(row.status || 'proposed'),
-          created: row.created_at ? String(row.created_at).slice(0, 10) : '',
-        }));
+        state.settlementBatches = batches.map(mapBatchRow);
       }
       if (disputes !== null) {
         state.disputeVault = disputes.map((row) => ({
@@ -4347,14 +5082,7 @@
         }));
       }
       if (obligations !== null) {
-        state.obligations = obligations.map((row) => ({
-          id: `OBL-${row.obligation_id}`,
-          from: row.debtor_name || `User #${row.debtor_id}`,
-          to: row.creditor_name || `User #${row.creditor_id}`,
-          amount: Number(row.amount || 0),
-          ref: row.invoice_number || `INV-${row.invoice_id}`,
-          status: formatStatusLabel(row.status || 'pending'),
-        }));
+        state.obligations = obligations.map(mapObligationRow);
       }
       if (participants !== null) {
         state.adminParticipants = participants.map((u) => ({

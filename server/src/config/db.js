@@ -31,14 +31,100 @@ const memStore = {
     { invoice_id: 1, agreement_id: 1, issuer_id: 5, invoice_number: 'INV-AGX-001', amount: 125000.0, due_date: '2026-12-15', document_hash: null, storage_key: null, original_file_name: null, status: 'pending', created_at: '2026-11-27T16:12:51.000Z' },
   ],
   financial_obligations: [
-    { obligation_id: 1, invoice_id: 1, debtor_id: 6, creditor_id: 5, amount: 125000.0, due_date: '2026-12-15', status: 'pending', created_at: '2026-11-27T16:12:51.000Z' },
+    {
+      obligation_id: 1,
+      invoice_id: 1,
+      debtor_id: 6,
+      creditor_id: 5,
+      amount: 125000.0,
+      currency: 'INR',
+      obligation_type: 'invoice_payable',
+      reference_code: 'INV-AGX-001',
+      notes: 'Wheat crop invoice payable (50 MT)',
+      due_date: '2026-12-15',
+      status: 'verified',
+      verified: true,
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: 5,
+      created_at: '2026-11-27T16:12:51.000Z',
+    },
+    {
+      obligation_id: 2,
+      invoice_id: null,
+      debtor_id: 5,
+      creditor_id: 7,
+      amount: 42000.0,
+      currency: 'INR',
+      obligation_type: 'freight_fee',
+      reference_code: 'FRT-AGX-014',
+      notes: 'Hapur to Meerut cold-chain freight haulage',
+      due_date: '2026-12-18',
+      status: 'verified',
+      verified: true,
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: 7,
+      created_at: '2026-11-28T09:30:00.000Z',
+    },
+    {
+      obligation_id: 3,
+      invoice_id: null,
+      debtor_id: 7,
+      creditor_id: 6,
+      amount: 28000.0,
+      currency: 'INR',
+      obligation_type: 'advance_repayment',
+      reference_code: 'ADV-AGX-009',
+      notes: 'Fuel and dispatch advance repayment',
+      due_date: '2026-12-20',
+      status: 'verified',
+      verified: true,
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: 6,
+      created_at: '2026-11-28T11:15:00.000Z',
+    },
+    {
+      obligation_id: 4,
+      invoice_id: null,
+      debtor_id: 5,
+      creditor_id: 9,
+      amount: 18500.0,
+      currency: 'INR',
+      obligation_type: 'storage_fee',
+      reference_code: 'WHR-AGX-004',
+      notes: 'Temporary silo grading & storage charge (awaiting verification)',
+      due_date: '2026-12-22',
+      status: 'pending',
+      verified: false,
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: 9,
+      created_at: '2026-11-29T08:00:00.000Z',
+    },
   ],
   shipments: [
     { shipment_id: 1, agreement_id: 1, transporter_id: 7, tracking_reference: 'AGX-DEMO-001', dispatch_date: '2026-11-27T21:42:51.000Z', status: 'delivered', created_at: '2026-11-27T16:12:51.000Z' },
   ],
   settlement_batches: [
-    { batch_id: 1, created_by: 8, total_amount: 125000.0, status: 'proposed', created_at: '2026-11-27T16:12:51.000Z' },
+    {
+      batch_id: 1,
+      created_by: 8,
+      total_amount: 125000.0,
+      gross_amount: 125000.0,
+      savings_amount: 0.0,
+      currency: 'INR',
+      transfer_count: 1,
+      participants_summary: 'Ananya Deshmukh, Harpreet Singh',
+      included_obligation_ids: [],
+      net_transfers: [{ from: 6, fromName: 'Ananya Deshmukh', to: 5, toName: 'Harpreet Singh', amount: '125000.00' }],
+      status: 'proposed',
+      created_at: '2026-11-27T16:12:51.000Z',
+    },
   ],
+  settlement_batch_items: [],
+  settlement_transfers: [],
   disputes: [],
   blockchain_events: [
     { event_id: 1, initiated_by: 8, entity_type: 'invoice', entity_id: 1, event_type: 'INVOICE_CREATED', transaction_hash: null, network_name: 'DEMO_NETWORK', event_status: 'pending', created_at: '2026-11-27T16:12:51.000Z' },
@@ -52,8 +138,11 @@ const memSeq = {
   crop_listings: 2,
   agreements: 2,
   invoices: 2,
+  financial_obligations: 5,
   shipments: 2,
   settlement_batches: 2,
+  settlement_batch_items: 1,
+  settlement_transfers: 1,
   disputes: 1,
   blockchain_events: 2,
   blockchain_anchors: 1,
@@ -177,6 +266,13 @@ async function executeMemoryQuery(sql, params = []) {
     const uid = Number(params[0]);
     const list = memStore.agreements.filter((a) => Number(a.farmer_id) === uid || Number(a.buyer_id) === uid);
     return [{ total: list.length }];
+  }
+
+  // Safe settlement participant directory (no password_hash, email, or phone)
+  if (s.includes('SELECT user_id,name,role,address FROM users')) {
+    return memStore.users
+      .map(({ user_id, name, role, address }) => ({ user_id, name, role, address }))
+      .sort((a, b) => Number(a.user_id) - Number(b.user_id));
   }
 
   // Admin directory
@@ -425,12 +521,38 @@ async function executeMemoryQuery(sql, params = []) {
   }
 
   // Financial obligations & Settlement batches
+  if (s.includes('FROM financial_obligations WHERE obligation_id = ?')) {
+    return memStore.financial_obligations
+      .filter((o) => Number(o.obligation_id) === Number(params[0]))
+      .map((o) => ({
+        ...o,
+        debtor_name: findUser(o.debtor_id)?.name || 'Participant',
+        debtor_role: findUser(o.debtor_id)?.role || '',
+        creditor_name: findUser(o.creditor_id)?.name || 'Participant',
+        creditor_role: findUser(o.creditor_id)?.role || '',
+      }));
+  }
+  if (s.includes('FROM financial_obligations WHERE debtor_id = ? AND creditor_id = ? AND amount = ? AND currency = ? AND obligation_type = ?')) {
+    const [debtorId, creditorId, amount, currency, obligationType] = params;
+    return memStore.financial_obligations.filter(
+      (o) =>
+        Number(o.debtor_id) === Number(debtorId) &&
+        Number(o.creditor_id) === Number(creditorId) &&
+        Math.round(Number(o.amount) * 100) === Math.round(Number(amount) * 100) &&
+        String(o.currency || 'INR').toUpperCase() === String(currency || 'INR').toUpperCase() &&
+        String(o.obligation_type || 'invoice_payable') === String(obligationType || 'invoice_payable') &&
+        !o.is_settled &&
+        !['settled', 'rejected', 'cancelled', 'completed'].includes(String(o.status || '').toLowerCase())
+    );
+  }
   if (s.includes('FROM financial_obligations o JOIN users d')) {
     const uid = Number(params[0]);
     const role = params[2];
+    const hasVisibilityFilter = s.includes('WHERE o.debtor_id=?');
     return memStore.financial_obligations
       .filter(
         (o) =>
+          !hasVisibilityFilter ||
           Number(o.debtor_id) === uid ||
           Number(o.creditor_id) === uid ||
           ['admin', 'financier', 'transporter', 'warehouse'].includes(role)
@@ -438,17 +560,189 @@ async function executeMemoryQuery(sql, params = []) {
       .map((o) => ({
         ...o,
         debtor_name: findUser(o.debtor_id)?.name || 'Participant',
+        debtor_role: findUser(o.debtor_id)?.role || '',
         creditor_name: findUser(o.creditor_id)?.name || 'Participant',
-        invoice_number: memStore.invoices.find((i) => Number(i.invoice_id) === Number(o.invoice_id))?.invoice_number || `INV-${o.invoice_id}`,
+        creditor_role: findUser(o.creditor_id)?.role || '',
+        invoice_number: o.invoice_id
+          ? memStore.invoices.find((i) => Number(i.invoice_id) === Number(o.invoice_id))?.invoice_number || `INV-${o.invoice_id}`
+          : null,
       }))
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  }
+  if (s.startsWith('INSERT INTO financial_obligations')) {
+    const [
+      invoice_id,
+      debtor_id,
+      creditor_id,
+      amount,
+      currency,
+      obligation_type,
+      reference_code,
+      notes,
+      due_date,
+      status,
+      verified,
+      created_by,
+    ] = params;
+    const id = memSeq.financial_obligations++;
+    memStore.financial_obligations.push({
+      obligation_id: id,
+      invoice_id: invoice_id ? Number(invoice_id) : null,
+      debtor_id: Number(debtor_id),
+      creditor_id: Number(creditor_id),
+      amount: Number(amount),
+      currency: String(currency || 'INR').toUpperCase(),
+      obligation_type: obligation_type || 'invoice_payable',
+      reference_code: reference_code || null,
+      notes: notes || null,
+      due_date: due_date || null,
+      status: status || 'pending',
+      verified: Boolean(verified),
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: created_by ? Number(created_by) : null,
+      created_at: new Date().toISOString(),
+    });
+    return { insertId: id, affectedRows: 1 };
+  }
+  if (s.startsWith('UPDATE financial_obligations SET status = ?, verified = ? WHERE obligation_id = ?')) {
+    const [status, verified, id] = params;
+    const row = memStore.financial_obligations.find((o) => Number(o.obligation_id) === Number(id));
+    if (!row) return { affectedRows: 0 };
+    row.status = status;
+    row.verified = Boolean(verified);
+    return { affectedRows: 1 };
+  }
+  if (s.startsWith('UPDATE financial_obligations SET reserved_batch_id = ?, status = ? WHERE obligation_id = ?')) {
+    const [batchId, status, id] = params;
+    const row = memStore.financial_obligations.find((o) => Number(o.obligation_id) === Number(id));
+    if (!row || row.reserved_batch_id != null || row.is_settled) return { affectedRows: 0 };
+    row.reserved_batch_id = Number(batchId);
+    row.status = status;
+    return { affectedRows: 1 };
+  }
+  if (s.startsWith('UPDATE financial_obligations SET status = ?, is_settled = ? WHERE reserved_batch_id = ?')) {
+    const [status, isSettled, batchId] = params;
+    let count = 0;
+    memStore.financial_obligations.forEach((o) => {
+      if (Number(o.reserved_batch_id) === Number(batchId)) {
+        o.status = status;
+        o.is_settled = Boolean(isSettled);
+        count++;
+      }
+    });
+    return { affectedRows: count };
+  }
+  if (s.startsWith('INSERT INTO settlement_batches')) {
+    const [
+      created_by,
+      total_amount,
+      gross_amount,
+      savings_amount,
+      currency,
+      transfer_count,
+      participants_summary,
+      status,
+    ] = params;
+    const id = memSeq.settlement_batches++;
+    memStore.settlement_batches.push({
+      batch_id: id,
+      created_by: Number(created_by),
+      total_amount: Number(total_amount || 0),
+      gross_amount: Number(gross_amount || 0),
+      savings_amount: Number(savings_amount || 0),
+      currency: String(currency || 'INR').toUpperCase(),
+      transfer_count: Number(transfer_count || 0),
+      participants_summary: participants_summary || '',
+      included_obligation_ids: [],
+      net_transfers: [],
+      status: status || 'proposed',
+      created_at: new Date().toISOString(),
+    });
+    return { insertId: id, affectedRows: 1 };
+  }
+  if (s.startsWith('INSERT INTO settlement_batch_items')) {
+    const [batch_id, obligation_id, included_amount] = params;
+    const id = memSeq.settlement_batch_items++;
+    memStore.settlement_batch_items.push({
+      item_id: id,
+      batch_id: Number(batch_id),
+      obligation_id: Number(obligation_id),
+      included_amount: Number(included_amount || 0),
+    });
+    const batch = memStore.settlement_batches.find((b) => Number(b.batch_id) === Number(batch_id));
+    if (batch) {
+      batch.included_obligation_ids = batch.included_obligation_ids || [];
+      if (!batch.included_obligation_ids.includes(Number(obligation_id))) {
+        batch.included_obligation_ids.push(Number(obligation_id));
+      }
+    }
+    return { insertId: id, affectedRows: 1 };
+  }
+  if (s.startsWith('INSERT INTO settlement_transfers')) {
+    const [batch_id, payer_id, payee_id, amount, status] = params;
+    const id = memSeq.settlement_transfers++;
+    memStore.settlement_transfers.push({
+      transfer_id: id,
+      batch_id: Number(batch_id),
+      payer_id: Number(payer_id),
+      payee_id: Number(payee_id),
+      amount: Number(amount || 0),
+      status: status || 'proposed',
+      created_at: new Date().toISOString(),
+    });
+    const batch = memStore.settlement_batches.find((b) => Number(b.batch_id) === Number(batch_id));
+    if (batch) {
+      batch.net_transfers = batch.net_transfers || [];
+      batch.net_transfers.push({
+        from: Number(payer_id),
+        fromName: findUser(payer_id)?.name || `User #${payer_id}`,
+        to: Number(payee_id),
+        toName: findUser(payee_id)?.name || `User #${payee_id}`,
+        amount: Number(amount || 0).toFixed(2),
+      });
+    }
+    return { insertId: id, affectedRows: 1 };
+  }
+  if (s.includes('FROM settlement_batch_items WHERE batch_id = ?')) {
+    return memStore.settlement_batch_items.filter((it) => Number(it.batch_id) === Number(params[0]));
+  }
+  if (s.includes('FROM settlement_transfers t JOIN users p')) {
+    return memStore.settlement_transfers
+      .filter((tr) => Number(tr.batch_id) === Number(params[0]))
+      .map((tr) => ({
+        ...tr,
+        payer_name: findUser(tr.payer_id)?.name || `User #${tr.payer_id}`,
+        payee_name: findUser(tr.payee_id)?.name || `User #${tr.payee_id}`,
+      }));
   }
   if (s.includes('FROM settlement_batches b JOIN users u')) {
     const uid = Number(params[0]);
     const role = params[1];
     return memStore.settlement_batches
       .filter((b) => Number(b.created_by) === uid || ['admin', 'farmer', 'buyer', 'financier', 'transporter', 'warehouse'].includes(role))
-      .map((b) => ({ ...b, creator_name: findUser(b.created_by)?.name || 'Admin' }))
+      .map((b) => {
+        const items = memStore.settlement_batch_items.filter((it) => Number(it.batch_id) === Number(b.batch_id));
+        const transfers = memStore.settlement_transfers
+          .filter((tr) => Number(tr.batch_id) === Number(b.batch_id))
+          .map((tr) => ({
+            from: tr.payer_id,
+            fromName: findUser(tr.payer_id)?.name || `User #${tr.payer_id}`,
+            to: tr.payee_id,
+            toName: findUser(tr.payee_id)?.name || `User #${tr.payee_id}`,
+            amount: Number(tr.amount || 0).toFixed(2),
+          }));
+        return {
+          ...b,
+          creator_name: findUser(b.created_by)?.name || 'Admin',
+          gross_amount: b.gross_amount ?? b.total_amount ?? 0,
+          savings_amount: b.savings_amount ?? 0,
+          currency: b.currency || 'INR',
+          transfer_count: transfers.length || b.transfer_count || 0,
+          included_obligation_ids: items.length ? items.map((it) => it.obligation_id) : (b.included_obligation_ids || []),
+          net_transfers: transfers.length ? transfers : (b.net_transfers || []),
+        };
+      })
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   }
   if (s.includes('FROM settlement_batches WHERE batch_id = ?')) {
@@ -460,6 +754,17 @@ async function executeMemoryQuery(sql, params = []) {
     if (!row) return { affectedRows: 0 };
     row.status = status;
     return { affectedRows: 1 };
+  }
+  if (s.startsWith('UPDATE settlement_transfers SET status = ? WHERE batch_id = ?')) {
+    const [status, batchId] = params;
+    let count = 0;
+    memStore.settlement_transfers.forEach((tr) => {
+      if (Number(tr.batch_id) === Number(batchId)) {
+        tr.status = status;
+        count++;
+      }
+    });
+    return { affectedRows: count };
   }
 
   // Disputes

@@ -29,10 +29,22 @@ async function startServer() {
   app.use(apiApp);
 
   if (process.env.NODE_ENV !== 'production') {
+    const fs = await import('node:fs');
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
+    });
+    const sourceHtmlPath = path.resolve(__dirname, 'index.source.html');
+    app.get(['/', '/index.html'], async (req, res, next) => {
+      try {
+        if (!fs.existsSync(sourceHtmlPath)) return next();
+        const raw = fs.readFileSync(sourceHtmlPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, raw);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

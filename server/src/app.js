@@ -16,6 +16,12 @@ const asyncHandler = require('./utils/async-handler');
 const HttpError = require('./utils/http-error');
 const { sha256Buffer } = require('./services/hash.service');
 const ledger = require('./services/blockchain-ledger.service');
+const {
+  calculateNetting,
+  parseAmountToPaise,
+  ALLOWED_CURRENCIES,
+  ALLOWED_OBLIGATION_TYPES,
+} = require('./services/settlement.service');
 
 fs.mkdirSync(env.uploadDir, { recursive: true });
 const uploadStorage = multer.diskStorage({
@@ -561,12 +567,93 @@ app.post(
 );
 
 // Settlements (prototype record & approval attestations only; no funds transferred)
+// Note: server/src/routes/settlements.routes.js targets an unmounted PostgreSQL UUID schema and is intentionally NOT mounted here.
+const MAX_OBLIGATION_AMOUNT = 1_000_000_000;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(value) {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function normalizeObligationRow(row) {
+  const status = String(row.status || 'pending').toLowerCase();
+  const isSettled = row.is_settled === true || row.is_settled === 1 || ['settled', 'completed', 'paid'].includes(status);
+  const isReserved =
+    (row.reserved_batch_id !== null && row.reserved_batch_id !== undefined && row.reserved_batch_id !== '') ||
+    status === 'reserved';
+  const verified =
+    typeof row.verified === 'boolean'
+      ? row.verified
+      : row.verified === 1 || row.verified === '1'
+        ? true
+        : ['verified', 'approved', 'confirmed', 'accepted', 'reserved', 'settled', 'completed'].includes(status);
+  return {
+    ...row,
+    amount: Number(row.amount || 0),
+    currency: String(row.currency || 'INR').toUpperCase(),
+    obligation_type: row.obligation_type || 'invoice_payable',
+    verified,
+    is_settled: isSettled,
+    reserved_batch_id: row.reserved_batch_id != null ? Number(row.reserved_batch_id) : null,
+    is_reserved: isReserved,
+  };
+}
+
+function decorateCalculation(calc, usersById) {
+  return {
+    ...calc,
+    netTotal: calc.netAmount,
+    transfers: calc.transfers.map((t) => {
+      const fromUser = usersById.get(Number(t.from));
+      const toUser = usersById.get(Number(t.to));
+      return {
+        ...t,
+        fromName: fromUser?.name || `User #${t.from}`,
+        fromRole: fromUser?.role || '',
+        toName: toUser?.name || `User #${t.to}`,
+        toRole: toUser?.role || '',
+      };
+    }),
+    participantNetPositions: calc.participantNetPositions.map((p) => {
+      const user = usersById.get(Number(p.participantId));
+      return {
+        ...p,
+        participantName: user?.name || `User #${p.participantId}`,
+        participantRole: user?.role || '',
+      };
+    }),
+    cycleReductions: (calc.cycleReductions || []).map((c) => ({
+      ...c,
+      participantNames: c.participants.map((pid) => usersById.get(Number(pid))?.name || `User #${pid}`),
+    })),
+  };
+}
+
+async function fetchParticipantDirectoryMap() {
+  const { rows } = await db.query('SELECT user_id,name,role,address FROM users ORDER BY user_id ASC');
+  const map = new Map();
+  rows.forEach((u) => map.set(Number(u.user_id), u));
+  return { rows, map };
+}
+
+app.get(
+  `${prefix}/settlements/participants`,
+  authenticate,
+  asyncHandler(async (_req, res) => {
+    const { rows } = await fetchParticipantDirectoryMap();
+    res.json({ items: rows });
+  })
+);
+
 app.get(
   `${prefix}/settlements/obligations`,
   authenticate,
   asyncHandler(async (req, res) => {
     const { rows } = await db.query(
-      `SELECT o.*,d.name debtor_name,c.name creditor_name,i.invoice_number
+      `SELECT o.*,d.name debtor_name,d.role debtor_role,c.name creditor_name,c.role creditor_role,i.invoice_number
        FROM financial_obligations o
        JOIN users d ON d.user_id=o.debtor_id
        JOIN users c ON c.user_id=o.creditor_id
@@ -575,7 +662,233 @@ app.get(
        ORDER BY o.created_at DESC`,
       [req.user.sub, req.user.sub, req.user.role]
     );
-    res.json({ items: rows });
+    const statusFilter = req.query.status ? String(req.query.status).trim().toLowerCase() : '';
+    const currencyFilter = req.query.currency ? String(req.query.currency).trim().toUpperCase() : '';
+    const items = rows
+      .map(normalizeObligationRow)
+      .filter((o) => (!statusFilter || String(o.status || '').toLowerCase() === statusFilter))
+      .filter((o) => (!currencyFilter || o.currency === currencyFilter));
+    res.json({ items });
+  })
+);
+
+app.post(
+  `${prefix}/settlements/obligations`,
+  authenticate,
+  authorize('farmer', 'buyer', 'transporter', 'warehouse', 'financier', 'admin'),
+  asyncHandler(async (req, res) => {
+    const debtorId = Number(req.body?.debtorId);
+    const creditorId = Number(req.body?.creditorId);
+    const rawAmount = req.body?.amount;
+    const currency = String(req.body?.currency || 'INR').trim().toUpperCase();
+    const obligationType = String(req.body?.obligationType || 'invoice_payable').trim().toLowerCase();
+    const referenceCode = req.body?.referenceCode ? String(req.body.referenceCode).trim() : '';
+    const notes = req.body?.notes ? String(req.body.notes).trim() : '';
+    const dueDate = req.body?.dueDate ? String(req.body.dueDate).trim() : '';
+    const rawInvoiceId = req.body?.invoiceId;
+    const requestedVerify = req.body?.autoVerify === true || req.body?.verified === true;
+
+    if (!Number.isInteger(debtorId) || debtorId <= 0 || !Number.isInteger(creditorId) || creditorId <= 0) {
+      throw new HttpError(400, 'Please select valid debtor and creditor participants.');
+    }
+    if (debtorId === creditorId) {
+      throw new HttpError(400, 'Debtor and creditor must be two different participants.');
+    }
+    if (!ALLOWED_CURRENCIES.includes(currency)) {
+      throw new HttpError(400, `Unsupported currency. Allowed currencies: ${ALLOWED_CURRENCIES.join(', ')}.`);
+    }
+    if (!ALLOWED_OBLIGATION_TYPES.includes(obligationType)) {
+      throw new HttpError(400, `Invalid obligation type. Allowed types: ${ALLOWED_OBLIGATION_TYPES.join(', ')}.`);
+    }
+
+    const amountPaise = parseAmountToPaise(rawAmount);
+    if (amountPaise === null || amountPaise <= 0n) {
+      throw new HttpError(400, 'Amount must be a positive number with up to 2 decimal places.');
+    }
+    const numericAmount = Number(amountPaise) / 100;
+    if (numericAmount > MAX_OBLIGATION_AMOUNT) {
+      throw new HttpError(400, `Amount cannot exceed ${currency} ${MAX_OBLIGATION_AMOUNT.toLocaleString('en-IN')}.`);
+    }
+    if (dueDate && !isValidIsoDate(dueDate)) {
+      throw new HttpError(400, 'Due date must be a valid date in YYYY-MM-DD format.');
+    }
+    if (referenceCode.length > 80) {
+      throw new HttpError(400, 'Reference code must be 80 characters or fewer.');
+    }
+    if (notes.length > 300) {
+      throw new HttpError(400, 'Notes must be 300 characters or fewer.');
+    }
+
+    let invoiceId = null;
+    if (rawInvoiceId !== undefined && rawInvoiceId !== null && String(rawInvoiceId).trim() !== '') {
+      const parsedInv = Number(rawInvoiceId);
+      if (!Number.isInteger(parsedInv) || parsedInv <= 0) {
+        throw new HttpError(400, 'Invalid invoice ID.');
+      }
+      const { rows: invRows } = await db.query('SELECT invoice_id FROM invoices WHERE invoice_id = ? OR invoice_number = ?', [parsedInv, String(parsedInv)]);
+      if (!invRows[0]) throw new HttpError(400, 'Referenced invoice does not exist.');
+      invoiceId = invRows[0].invoice_id;
+    }
+
+    const { rows: debtorRows } = await db.query('SELECT user_id,name,role FROM users WHERE user_id=?', [debtorId]);
+    const { rows: creditorRows } = await db.query('SELECT user_id,name,role FROM users WHERE user_id=?', [creditorId]);
+    const debtor = debtorRows[0];
+    const creditor = creditorRows[0];
+    if (!debtor || !creditor) {
+      throw new HttpError(400, 'Selected debtor or creditor participant does not exist.');
+    }
+
+    // Ownership check: non-admin/non-financier users may only create obligations involving themselves.
+    const isPrivileged = ['admin', 'financier'].includes(req.user.role);
+    if (!isPrivileged && Number(req.user.sub) !== debtorId && Number(req.user.sub) !== creditorId) {
+      throw new HttpError(403, 'You can only create obligations where you are the debtor or creditor.');
+    }
+
+    // Duplicate prevention: reject matching active obligation with same parties, amount, currency, type, and ref/due date.
+    const { rows: dupCandidates } = await db.query(
+      'SELECT * FROM financial_obligations WHERE debtor_id = ? AND creditor_id = ? AND amount = ? AND currency = ? AND obligation_type = ?',
+      [debtorId, creditorId, numericAmount, currency, obligationType]
+    );
+    const normalizedRef = referenceCode.toLowerCase();
+    const isDuplicate = dupCandidates.some((existing) => {
+      const st = String(existing.status || '').toLowerCase();
+      if (existing.is_settled || ['settled', 'rejected', 'cancelled', 'completed'].includes(st)) return false;
+      const existingRef = String(existing.reference_code || '').trim().toLowerCase();
+      const existingDue = existing.due_date ? String(existing.due_date).slice(0, 10) : '';
+      if (normalizedRef && existingRef) return normalizedRef === existingRef;
+      if (invoiceId && existing.invoice_id && Number(invoiceId) === Number(existing.invoice_id)) return true;
+      return existingDue === (dueDate || '');
+    });
+    if (isDuplicate) {
+      throw new HttpError(409, 'A matching active financial obligation already exists for these participants, amount, and reference/due date.');
+    }
+
+    // Only admin/financier may verify an obligation immediately at creation.
+    const isVerified = isPrivileged && requestedVerify;
+    const status = isVerified ? 'verified' : 'pending';
+    const finalRef = referenceCode || `OBL-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+
+    const inserted = await db.query(
+      `INSERT INTO financial_obligations(invoice_id,debtor_id,creditor_id,amount,currency,obligation_type,reference_code,notes,due_date,status,verified,created_by)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [
+        invoiceId,
+        debtorId,
+        creditorId,
+        numericAmount,
+        currency,
+        obligationType,
+        finalRef,
+        notes || null,
+        dueDate || null,
+        status,
+        isVerified ? 1 : 0,
+        req.user.sub,
+      ]
+    );
+
+    const created = normalizeObligationRow({
+      obligation_id: inserted.insertId,
+      invoice_id: invoiceId,
+      debtor_id: debtorId,
+      debtor_name: debtor.name,
+      debtor_role: debtor.role,
+      creditor_id: creditorId,
+      creditor_name: creditor.name,
+      creditor_role: creditor.role,
+      amount: numericAmount,
+      currency,
+      obligation_type: obligationType,
+      reference_code: finalRef,
+      notes: notes || null,
+      due_date: dueDate || null,
+      status,
+      verified: isVerified,
+      is_settled: false,
+      reserved_batch_id: null,
+      created_by: req.user.sub,
+      created_at: new Date().toISOString(),
+    });
+
+    res.status(201).json({
+      item: created,
+      notice: isVerified
+        ? 'Financial obligation saved and verified for circular netting. No funds were transferred.'
+        : 'Financial obligation saved as pending verification. An admin or financier must verify it before netting.',
+    });
+  })
+);
+
+app.post(
+  `${prefix}/settlements/obligations/:id/verify`,
+  authenticate,
+  authorize('admin', 'financier'),
+  asyncHandler(async (req, res) => {
+    const obligationId = Number(String(req.params.id).replace(/^OBL-/i, ''));
+    if (!Number.isInteger(obligationId) || obligationId <= 0) {
+      throw new HttpError(400, 'Invalid obligation ID.');
+    }
+    const { rows } = await db.query('SELECT * FROM financial_obligations WHERE obligation_id = ?', [obligationId]);
+    const obl = rows[0];
+    if (!obl) throw new HttpError(404, 'Financial obligation not found.');
+    const normalized = normalizeObligationRow(obl);
+    if (normalized.is_settled) {
+      throw new HttpError(409, 'Settled obligations cannot be re-verified.');
+    }
+    if (['disputed', 'rejected', 'cancelled'].includes(String(normalized.status || '').toLowerCase())) {
+      throw new HttpError(409, `Cannot verify an obligation with status "${normalized.status}".`);
+    }
+    if (normalized.is_reserved) {
+      throw new HttpError(409, `Obligation is already reserved in settlement batch SET-${normalized.reserved_batch_id}.`);
+    }
+    await db.query('UPDATE financial_obligations SET status = ?, verified = ? WHERE obligation_id = ?', [
+      'verified',
+      1,
+      obligationId,
+    ]);
+    res.json({
+      item: { ...normalized, status: 'verified', verified: true },
+      notice: `Obligation OBL-${obligationId} verified and eligible for circular netting.`,
+    });
+  })
+);
+
+app.post(
+  `${prefix}/settlements/calculate`,
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const currency = String(req.body?.currency || 'INR').trim().toUpperCase();
+    if (!ALLOWED_CURRENCIES.includes(currency)) {
+      throw new HttpError(400, `Unsupported currency. Allowed currencies: ${ALLOWED_CURRENCIES.join(', ')}.`);
+    }
+    const requestedIds = Array.isArray(req.body?.obligationIds)
+      ? req.body.obligationIds.map((id) => Number(String(id).replace(/^OBL-/i, ''))).filter((n) => Number.isInteger(n) && n > 0)
+      : null;
+
+    const { map: usersById } = await fetchParticipantDirectoryMap();
+    const { rows } = await db.query(
+      `SELECT o.*,d.name debtor_name,d.role debtor_role,c.name creditor_name,c.role creditor_role,i.invoice_number
+       FROM financial_obligations o
+       JOIN users d ON d.user_id=o.debtor_id
+       JOIN users c ON c.user_id=o.creditor_id
+       LEFT JOIN invoices i ON i.invoice_id=o.invoice_id
+       ORDER BY o.created_at DESC`,
+      []
+    );
+
+    const scoped = rows
+      .map(normalizeObligationRow)
+      .filter((o) => o.currency === currency)
+      .filter((o) => (!requestedIds || requestedIds.length === 0 ? true : requestedIds.includes(Number(o.obligation_id))));
+
+    const rawCalc = calculateNetting(scoped);
+    const calculation = decorateCalculation(rawCalc, usersById);
+
+    res.json({
+      currency,
+      ...calculation,
+      notice: 'Proposed circular netting calculation based on verified, unsettled, unreserved obligations. No real funds are transferred.',
+    });
   })
 );
 
@@ -592,6 +905,136 @@ app.get(
       [req.user.sub, req.user.role]
     );
     res.json({ items: rows });
+  })
+);
+
+app.post(
+  `${prefix}/settlements/batches`,
+  authenticate,
+  authorize('admin', 'financier'),
+  asyncHandler(async (req, res) => {
+    const currency = String(req.body?.currency || 'INR').trim().toUpperCase();
+    if (!ALLOWED_CURRENCIES.includes(currency)) {
+      throw new HttpError(400, `Unsupported currency. Allowed currencies: ${ALLOWED_CURRENCIES.join(', ')}.`);
+    }
+    const requestedIds = Array.isArray(req.body?.obligationIds)
+      ? req.body.obligationIds.map((id) => Number(String(id).replace(/^OBL-/i, ''))).filter((n) => Number.isInteger(n) && n > 0)
+      : null;
+
+    const { map: usersById } = await fetchParticipantDirectoryMap();
+    const { rows } = await db.query(
+      `SELECT o.*,d.name debtor_name,d.role debtor_role,c.name creditor_name,c.role creditor_role,i.invoice_number
+       FROM financial_obligations o
+       JOIN users d ON d.user_id=o.debtor_id
+       JOIN users c ON c.user_id=o.creditor_id
+       LEFT JOIN invoices i ON i.invoice_id=o.invoice_id
+       ORDER BY o.created_at DESC`,
+      []
+    );
+
+    const candidates = rows
+      .map(normalizeObligationRow)
+      .filter((o) => o.currency === currency)
+      .filter((o) => (!requestedIds || requestedIds.length === 0 ? true : requestedIds.includes(Number(o.obligation_id))));
+
+    const rawCalc = calculateNetting(candidates);
+    if (!rawCalc.includedObligationIds.length) {
+      throw new HttpError(
+        409,
+        'No eligible verified, unsettled, and unreserved obligations are available to create a settlement batch.'
+      );
+    }
+
+    const calculation = decorateCalculation(rawCalc, usersById);
+    const participantsSummary = calculation.participantNetPositions
+      .map((p) => p.participantName)
+      .join(', ');
+
+    const insertedBatch = await db.query(
+      `INSERT INTO settlement_batches(created_by,total_amount,gross_amount,savings_amount,currency,transfer_count,participants_summary,status)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      [
+        req.user.sub,
+        Number(calculation.netAmount),
+        Number(calculation.grossAmount),
+        Number(calculation.savingsAmount),
+        currency,
+        calculation.netTransferCount,
+        participantsSummary,
+        'proposed',
+      ]
+    );
+    const batchId = insertedBatch.insertId;
+
+    const byOblId = new Map(candidates.map((o) => [Number(o.obligation_id), o]));
+    for (const oblId of rawCalc.includedObligationIds) {
+      const obl = byOblId.get(Number(oblId));
+      const reserveRes = await db.query(
+        'UPDATE financial_obligations SET reserved_batch_id = ?, status = ? WHERE obligation_id = ?',
+        [batchId, 'reserved', Number(oblId)]
+      );
+      if (reserveRes.affectedRows === 0) {
+        throw new HttpError(409, `Obligation OBL-${oblId} is already reserved in another settlement batch.`);
+      }
+      await db.query(
+        'INSERT INTO settlement_batch_items(batch_id,obligation_id,included_amount) VALUES(?,?,?)',
+        [batchId, Number(oblId), Number(obl?.amount || 0)]
+      );
+    }
+
+    for (const transfer of calculation.transfers) {
+      await db.query(
+        'INSERT INTO settlement_transfers(batch_id,payer_id,payee_id,amount,status) VALUES(?,?,?,?,?)',
+        [batchId, Number(transfer.from), Number(transfer.to), Number(transfer.amount), 'proposed']
+      );
+    }
+
+    let blockchainEvent = null;
+    let blockchainError = null;
+    try {
+      blockchainEvent = await ledger.recordWorkflowEventAndPersist({
+        entityType: 'settlement_batch',
+        entityId: `SET-${batchId}`,
+        eventType: 'SETTLEMENT_BATCH_CREATED',
+        actorUserId: req.user.sub,
+        details: {
+          batchId,
+          currency,
+          grossAmount: calculation.grossAmount,
+          netAmount: calculation.netAmount,
+          savingsAmount: calculation.savingsAmount,
+          obligationCount: rawCalc.includedObligationIds.length,
+          prototypeRecordOnly: true,
+        },
+      });
+    } catch (err) {
+      blockchainError = err.message;
+    }
+
+    const batchItem = {
+      batch_id: batchId,
+      created_by: req.user.sub,
+      creator_name: req.user.name || 'Participant',
+      total_amount: Number(calculation.netAmount),
+      gross_amount: Number(calculation.grossAmount),
+      savings_amount: Number(calculation.savingsAmount),
+      currency,
+      transfer_count: calculation.netTransferCount,
+      participants_summary: participantsSummary,
+      included_obligation_ids: rawCalc.includedObligationIds,
+      net_transfers: calculation.transfers,
+      status: 'proposed',
+      created_at: new Date().toISOString(),
+    };
+
+    res.status(201).json({
+      item: batchItem,
+      calculation,
+      reservedObligationIds: rawCalc.includedObligationIds,
+      notice: `Settlement batch SET-${batchId} created with ${rawCalc.includedObligationIds.length} reserved verified obligations. No real funds were transferred.`,
+      blockchainEvent,
+      blockchainError,
+    });
   })
 );
 
@@ -638,6 +1081,12 @@ app.post(
     const batch = rows[0];
     if (!batch) throw new HttpError(404, 'Settlement batch not found.');
     await db.query('UPDATE settlement_batches SET status = ? WHERE batch_id = ?', ['completed', batch.batch_id]);
+    await db.query('UPDATE settlement_transfers SET status = ? WHERE batch_id = ?', ['completed', batch.batch_id]);
+    await db.query('UPDATE financial_obligations SET status = ?, is_settled = ? WHERE reserved_batch_id = ?', [
+      'settled',
+      1,
+      batch.batch_id,
+    ]);
 
     let blockchainEvent = null;
     let blockchainError = null;
@@ -654,7 +1103,7 @@ app.post(
     }
     res.json({
       item: { ...batch, status: 'completed' },
-      notice: 'Prototype settlement milestone recorded. No funds or tokens were transferred.',
+      notice: 'Prototype settlement milestone recorded. Reserved obligations marked settled. No funds or tokens were transferred.',
       blockchainEvent,
       blockchainError,
     });

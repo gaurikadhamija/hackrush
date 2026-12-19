@@ -68,8 +68,19 @@
     shipments: () => request('/shipments'),
     updateShipmentStatus: (id, status) =>
       request(`/shipments/${encodeURIComponent(id)}/status`, { method: 'POST', body: json({ status }) }),
-    obligations: () => request('/settlements/obligations'),
+    settlementParticipants: () => request('/settlements/participants'),
+    obligations: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set('status', params.status);
+      if (params.currency) qs.set('currency', params.currency);
+      const queryStr = qs.toString();
+      return request(`/settlements/obligations${queryStr ? `?${queryStr}` : ''}`);
+    },
+    createObligation: (data) => request('/settlements/obligations', { method: 'POST', body: json(data) }),
+    verifyObligation: (id) => request(`/settlements/obligations/${encodeURIComponent(id)}/verify`, { method: 'POST', body: json({}) }),
+    calculateNetting: (data = {}) => request('/settlements/calculate', { method: 'POST', body: json(data) }),
     settlementBatches: () => request('/settlements/batches'),
+    createSettlementBatch: (data = {}) => request('/settlements/batches', { method: 'POST', body: json(data) }),
     approveSettlementBatch: (id) =>
       request(`/settlements/batches/${encodeURIComponent(id)}/approve`, { method: 'POST', body: json({}) }),
     completeSettlementBatch: (id) =>

@@ -989,6 +989,24 @@
       });
     });
 
+    [
+      [signInEmail, signInEmailErr],
+      [signInPassword, signInPwErr],
+      [regName, regNameErr],
+      [regEmail, regEmailErr],
+      [regRole, regRoleErr],
+      [regPassword, regPwErr],
+      [regConfirm, regConfirmErr],
+    ].forEach(([input, errEl]) => {
+      if (!input || !errEl) return;
+      const evt = input.tagName === 'SELECT' ? 'change' : 'input';
+      input.addEventListener(evt, () => {
+        if (input.classList.contains('is-invalid')) {
+          setFieldError(input, errEl, '');
+        }
+      });
+    });
+
     // Sign In Form Validation & API Authentication
     signInForm?.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -1006,12 +1024,23 @@
       else setFieldError(signInPassword, signInPwErr, '');
       if (!valid) return;
 
+      const submitBtn = signInForm.querySelector('button[type="submit"]');
+      const origHtml = submitBtn ? submitBtn.innerHTML : '';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Signing in...';
+      }
       try {
         const result = await window.AgriSettleXAPI.login({ email: emailVal, password: pwVal });
         const user = result.user;
         enterWorkspace({ id: user.id, name: user.fullName, email: user.email, role: user.role }, false, result.token);
       } catch (error) {
         setFieldError(signInPassword, signInPwErr, error.message || 'Unable to sign in. Check your API connection.');
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = origHtml;
+        }
       }
     });
 
@@ -1040,12 +1069,23 @@
       else setFieldError(regConfirm, regConfirmErr, '');
       if (!valid) return;
 
+      const submitBtn = registerForm.querySelector('button[type="submit"]');
+      const origHtml = submitBtn ? submitBtn.innerHTML : '';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Creating account...';
+      }
       try {
         const result = await window.AgriSettleXAPI.register({ fullName: nameVal, email: emailVal, password: pwVal, role: roleVal });
         const user = result.user;
         enterWorkspace({ id: user.id, name: user.fullName, email: user.email, role: user.role }, false, result.token);
       } catch (error) {
         setFieldError(regEmail, regEmailErr, error.message || 'Unable to register. Check your API connection.');
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = origHtml;
+        }
       }
     });
 

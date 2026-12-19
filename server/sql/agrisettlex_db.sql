@@ -127,12 +127,20 @@ INSERT INTO `delivery_confirmations` (`confirmation_id`, `shipment_id`, `confirm
 
 CREATE TABLE `financial_obligations` (
   `obligation_id` int(10) UNSIGNED NOT NULL,
-  `invoice_id` int(10) UNSIGNED NOT NULL,
+  `invoice_id` int(10) UNSIGNED DEFAULT NULL,
   `debtor_id` int(10) UNSIGNED NOT NULL,
   `creditor_id` int(10) UNSIGNED NOT NULL,
   `amount` decimal(12,2) NOT NULL,
+  `currency` char(3) NOT NULL DEFAULT 'INR',
+  `obligation_type` varchar(40) NOT NULL DEFAULT 'invoice_payable',
+  `reference_code` varchar(80) DEFAULT NULL,
+  `notes` varchar(300) DEFAULT NULL,
   `due_date` date DEFAULT NULL,
   `status` varchar(30) DEFAULT 'pending',
+  `verified` tinyint(1) NOT NULL DEFAULT 0,
+  `is_settled` tinyint(1) NOT NULL DEFAULT 0,
+  `reserved_batch_id` int(10) UNSIGNED DEFAULT NULL,
+  `created_by` int(10) UNSIGNED DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -140,8 +148,8 @@ CREATE TABLE `financial_obligations` (
 -- Dumping data for table `financial_obligations`
 --
 
-INSERT INTO `financial_obligations` (`obligation_id`, `invoice_id`, `debtor_id`, `creditor_id`, `amount`, `due_date`, `status`, `created_at`) VALUES
-(1, 1, 6, 5, 125000.00, '2026-12-15', 'pending', '2026-11-27 16:12:51');
+INSERT INTO `financial_obligations` (`obligation_id`, `invoice_id`, `debtor_id`, `creditor_id`, `amount`, `currency`, `obligation_type`, `reference_code`, `notes`, `due_date`, `status`, `verified`, `is_settled`, `reserved_batch_id`, `created_by`, `created_at`) VALUES
+(1, 1, 6, 5, 125000.00, 'INR', 'invoice_payable', 'INV-AGX-001', 'Wheat crop invoice payable (50 MT)', '2026-12-15', 'verified', 1, 0, NULL, 5, '2026-11-27 16:12:51');
 
 -- --------------------------------------------------------
 
@@ -225,6 +233,11 @@ CREATE TABLE `settlement_batches` (
   `batch_id` int(10) UNSIGNED NOT NULL,
   `created_by` int(10) UNSIGNED NOT NULL,
   `total_amount` decimal(14,2) DEFAULT 0.00,
+  `gross_amount` decimal(14,2) DEFAULT 0.00,
+  `savings_amount` decimal(14,2) DEFAULT 0.00,
+  `currency` char(3) NOT NULL DEFAULT 'INR',
+  `transfer_count` int(10) UNSIGNED NOT NULL DEFAULT 0,
+  `participants_summary` varchar(500) DEFAULT NULL,
   `status` varchar(30) DEFAULT 'proposed',
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -233,8 +246,8 @@ CREATE TABLE `settlement_batches` (
 -- Dumping data for table `settlement_batches`
 --
 
-INSERT INTO `settlement_batches` (`batch_id`, `created_by`, `total_amount`, `status`, `created_at`) VALUES
-(1, 8, 125000.00, 'proposed', '2026-11-27 16:12:51');
+INSERT INTO `settlement_batches` (`batch_id`, `created_by`, `total_amount`, `gross_amount`, `savings_amount`, `currency`, `transfer_count`, `participants_summary`, `status`, `created_at`) VALUES
+(1, 8, 125000.00, 125000.00, 0.00, 'INR', 1, 'Ananya Deshmukh, Harpreet Singh', 'proposed', '2026-11-27 16:12:51');
 
 -- --------------------------------------------------------
 

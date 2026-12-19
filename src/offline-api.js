@@ -983,14 +983,287 @@
       return { item: shp, blockchainEvent };
     },
 
-    obligations: async () => {
+    settlementParticipants: async () => {
       const db = loadDB();
-      return { items: db.obligations.slice() };
+      return {
+        items: db.users.map((u) => ({
+          user_id: u.user_id,
+          name: u.name,
+          role: u.role,
+          address: u.address || '',
+        })),
+      };
+    },
+
+    obligations: async (params = {}) => {
+      const db = loadDB();
+      const statusFilter = params.status ? String(params.status).trim().toLowerCase() : '';
+      const currencyFilter = params.currency ? String(params.currency).trim().toUpperCase() : '';
+      const items = db.obligations
+        .map((o) => {
+          const st = String(o.status || 'pending').toLowerCase();
+          const debtor = db.users.find((u) => u.name === o.debtor_name || Number(u.user_id) === Number(o.debtor_id));
+          const creditor = db.users.find((u) => u.name === o.creditor_name || Number(u.user_id) === Number(o.creditor_id));
+          return {
+            ...o,
+            debtor_id: o.debtor_id || debtor?.user_id || 0,
+            debtor_role: o.debtor_role || debtor?.role || '',
+            creditor_id: o.creditor_id || creditor?.user_id || 0,
+            creditor_role: o.creditor_role || creditor?.role || '',
+            currency: String(o.currency || 'INR').toUpperCase(),
+            obligation_type: o.obligation_type || 'invoice_payable',
+            reference_code: o.reference_code || o.invoice_number || `OBL-${o.obligation_id}`,
+            verified: typeof o.verified === 'boolean' ? o.verified : ['verified', 'approved', 'reserved', 'settled', 'completed'].includes(st),
+            is_settled: Boolean(o.is_settled || st === 'settled' || st === 'completed'),
+            reserved_batch_id: o.reserved_batch_id != null ? Number(o.reserved_batch_id) : null,
+            is_reserved: Boolean(o.reserved_batch_id != null || st === 'reserved'),
+          };
+        })
+        .filter((o) => (!statusFilter || String(o.status || '').toLowerCase() === statusFilter))
+        .filter((o) => (!currencyFilter || o.currency === currencyFilter));
+      return { items };
+    },
+
+    createObligation: async (payload = {}) => {
+      const db = loadDB();
+      const actor = requireActor(db);
+      const debtorId = Number(payload.debtorId);
+      const creditorId = Number(payload.creditorId);
+      const amount = Number(payload.amount);
+      const currency = String(payload.currency || 'INR').trim().toUpperCase();
+      const obligationType = String(payload.obligationType || 'invoice_payable').trim().toLowerCase();
+      const referenceCode = payload.referenceCode ? String(payload.referenceCode).trim() : '';
+      const dueDate = payload.dueDate ? String(payload.dueDate).trim() : '';
+      const notes = payload.notes ? String(payload.notes).trim() : '';
+      if (!Number.isInteger(debtorId) || !Number.isInteger(creditorId) || debtorId === creditorId) {
+        throw new Error('Select two distinct participants.');
+      }
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error('Amount must be a positive number.');
+      }
+      const debtor = db.users.find((u) => Number(u.user_id) === debtorId);
+      const creditor = db.users.find((u) => Number(u.user_id) === creditorId);
+      if (!debtor || !creditor) throw new Error('Selected participant does not exist.');
+      const isPrivileged = ['admin', 'financier'].includes(actor.role);
+      if (!isPrivileged && Number(actor.user_id) !== debtorId && Number(actor.user_id) !== creditorId) {
+        throw new Error('You can only create obligations where you are the debtor or creditor.');
+      }
+      const dup = db.obligations.some((o) => {
+        const st = String(o.status || '').toLowerCase();
+        if (o.is_settled || ['settled', 'rejected', 'cancelled', 'completed'].includes(st)) return false;
+        const sameParties = Number(o.debtor_id) === debtorId && Number(o.creditor_id) === creditorId;
+        const sameAmt = Math.round(Number(o.amount) * 100) === Math.round(amount * 100);
+        const sameType = (o.obligation_type || 'invoice_payable') === obligationType;
+        const sameRef = referenceCode && o.reference_code && String(o.reference_code).toLowerCase() === referenceCode.toLowerCase();
+        const sameDue = !referenceCode && String(o.due_date || '') === dueDate;
+        return sameParties && sameAmt && sameType && (sameRef || sameDue);
+      });
+      if (dup) throw new Error('A matching active obligation already exists.');
+      const isVerified = isPrivileged && (payload.autoVerify === true || payload.verified === true);
+      const oid = (db.seq.obligation = (db.seq.obligation || db.obligations.length + 1) + 1);
+      const item = {
+        obligation_id: oid,
+        invoice_id: null,
+        invoice_number: null,
+        debtor_id: debtorId,
+        debtor_name: debtor.name,
+        debtor_role: debtor.role,
+        creditor_id: creditorId,
+        creditor_name: creditor.name,
+        creditor_role: creditor.role,
+        amount: Math.round(amount * 100) / 100,
+        currency,
+        obligation_type: obligationType,
+        reference_code: referenceCode || `OBL-${String(oid).padStart(3, '0')}`,
+        notes: notes || null,
+        due_date: dueDate || null,
+        status: isVerified ? 'verified' : 'pending',
+        verified: isVerified,
+        is_settled: false,
+        reserved_batch_id: null,
+        is_reserved: false,
+        created_by: actor.user_id,
+        created_at: new Date().toISOString(),
+      };
+      db.obligations.unshift(item);
+      saveDB(db);
+      return {
+        item,
+        notice: isVerified
+          ? 'Obligation saved and verified for circular netting (offline local storage).'
+          : 'Obligation saved as pending verification (offline local storage).',
+      };
+    },
+
+    verifyObligation: async (id) => {
+      const db = loadDB();
+      const actor = requireActor(db);
+      if (!['admin', 'financier'].includes(actor.role)) {
+        throw new Error('Only Admin or Financier roles can verify obligations.');
+      }
+      const oid = parseNumericId(id);
+      const obl = db.obligations.find((o) => Number(o.obligation_id) === oid);
+      if (!obl) throw new Error('Financial obligation not found.');
+      if (obl.is_settled || String(obl.status).toLowerCase() === 'settled') {
+        throw new Error('Settled obligations cannot be re-verified.');
+      }
+      if (obl.reserved_batch_id != null || String(obl.status).toLowerCase() === 'reserved') {
+        throw new Error('Reserved obligations cannot be modified.');
+      }
+      obl.status = 'verified';
+      obl.verified = true;
+      saveDB(db);
+      return { item: obl, notice: `Obligation OBL-${oid} verified for circular netting.` };
+    },
+
+    calculateNetting: async (payload = {}) => {
+      const db = loadDB();
+      const currency = String(payload.currency || 'INR').trim().toUpperCase();
+      const balances = new Map();
+      const edgeMap = new Map();
+      const includedObligationIds = [];
+      let grossPaise = 0;
+      let excludedUnverifiedCount = 0;
+      let excludedSettledCount = 0;
+      let excludedReservedCount = 0;
+      let excludedDisputedCount = 0;
+
+      db.obligations.forEach((o) => {
+        if (String(o.currency || 'INR').toUpperCase() !== currency) return;
+        const st = String(o.status || 'pending').toLowerCase();
+        const isSettled = Boolean(o.is_settled || st === 'settled' || st === 'completed');
+        const isDisputed = st === 'disputed' || st === 'rejected' || st === 'cancelled';
+        const isReserved = Boolean(o.reserved_batch_id != null || st === 'reserved');
+        const isVerified = typeof o.verified === 'boolean' ? o.verified : ['verified', 'approved', 'confirmed', 'accepted'].includes(st);
+        if (isSettled) { excludedSettledCount += 1; return; }
+        if (isDisputed) { excludedDisputedCount += 1; return; }
+        if (isReserved) { excludedReservedCount += 1; return; }
+        if (!isVerified) { excludedUnverifiedCount += 1; return; }
+        const amt = Math.round(Number(o.amount || 0) * 100);
+        if (amt <= 0) return;
+        const from = Number(o.debtor_id || 0) || o.debtor_name;
+        const to = Number(o.creditor_id || 0) || o.creditor_name;
+        grossPaise += amt;
+        includedObligationIds.push(o.obligation_id);
+        balances.set(from, (balances.get(from) || 0) - amt);
+        balances.set(to, (balances.get(to) || 0) + amt);
+        const key = `${from}::${to}`;
+        const existing = edgeMap.get(key);
+        if (existing) existing.amount += amt;
+        else edgeMap.set(key, { from, to, fromName: o.debtor_name, toName: o.creditor_name, amount: amt });
+      });
+
+      const debtors = [];
+      const creditors = [];
+      const participantNetPositions = [];
+      balances.forEach((net, pid) => {
+        const u = db.users.find((x) => Number(x.user_id) === Number(pid) || x.name === pid);
+        participantNetPositions.push({
+          participantId: pid,
+          participantName: u?.name || String(pid),
+          participantRole: u?.role || '',
+          netAmount: (net / 100).toFixed(2),
+        });
+        if (net < 0) debtors.push({ id: pid, name: u?.name || String(pid), amt: -net });
+        if (net > 0) creditors.push({ id: pid, name: u?.name || String(pid), amt: net });
+      });
+      debtors.sort((a, b) => b.amt - a.amt);
+      creditors.sort((a, b) => b.amt - a.amt);
+      const transfers = [];
+      let i = 0; let j = 0;
+      while (i < debtors.length && j < creditors.length) {
+        const pay = Math.min(debtors[i].amt, creditors[j].amt);
+        if (pay > 0) {
+          transfers.push({
+            from: debtors[i].id,
+            fromName: debtors[i].name,
+            to: creditors[j].id,
+            toName: creditors[j].name,
+            amount: (pay / 100).toFixed(2),
+          });
+        }
+        debtors[i].amt -= pay;
+        creditors[j].amt -= pay;
+        if (debtors[i].amt <= 0) i += 1;
+        if (creditors[j].amt <= 0) j += 1;
+      }
+      const netPaise = transfers.reduce((s, t) => s + Math.round(Number(t.amount) * 100), 0);
+      const savingsPaise = Math.max(0, grossPaise - netPaise);
+      const savingsPercent = grossPaise > 0 ? Math.round((savingsPaise / grossPaise) * 10000) / 100 : 0;
+      return {
+        currency,
+        grossAmount: (grossPaise / 100).toFixed(2),
+        netAmount: (netPaise / 100).toFixed(2),
+        netTotal: (netPaise / 100).toFixed(2),
+        savingsAmount: (savingsPaise / 100).toFixed(2),
+        savingsPercent,
+        netTransferCount: transfers.length,
+        cyclesCancelled: grossPaise > netPaise ? 1 : 0,
+        transfers,
+        participantNetPositions,
+        includedObligationIds,
+        includedCount: includedObligationIds.length,
+        excludedUnverifiedCount,
+        excludedSettledCount,
+        excludedReservedCount,
+        excludedDisputedCount,
+        notice: 'Offline circular netting calculation over verified, unsettled, unreserved obligations. No real funds transferred.',
+      };
     },
 
     settlementBatches: async () => {
       const db = loadDB();
       return { items: db.settlementBatches.slice() };
+    },
+
+    createSettlementBatch: async (payload = {}) => {
+      const db = loadDB();
+      const actor = requireActor(db);
+      if (!['admin', 'financier'].includes(actor.role)) {
+        throw new Error('Only Admin or Financier roles can create settlement batches.');
+      }
+      const calc = await window.AgriSettleXAPI.calculateNetting(payload);
+      if (!calc.includedObligationIds.length) {
+        throw new Error('No eligible verified, unreserved obligations available for a settlement batch.');
+      }
+      const bid = (db.seq.batch = (db.seq.batch || db.settlementBatches.length + 1) + 1);
+      const batch = {
+        batch_id: bid,
+        created_by: actor.user_id,
+        creator_name: actor.name,
+        total_amount: Number(calc.netAmount),
+        gross_amount: Number(calc.grossAmount),
+        savings_amount: Number(calc.savingsAmount),
+        currency: calc.currency,
+        transfer_count: calc.netTransferCount,
+        participants_summary: calc.participantNetPositions.map((p) => p.participantName).join(', '),
+        included_obligation_ids: calc.includedObligationIds,
+        net_transfers: calc.transfers,
+        status: 'proposed',
+        created_at: new Date().toISOString(),
+      };
+      db.settlementBatches.unshift(batch);
+      db.obligations.forEach((o) => {
+        if (calc.includedObligationIds.includes(o.obligation_id)) {
+          o.reserved_batch_id = bid;
+          o.status = 'reserved';
+        }
+      });
+      const blockchainEvent = appendWorkflowEvent(db, {
+        entityType: 'settlement_batch',
+        entityId: `SET-${bid}`,
+        eventType: 'SETTLEMENT_BATCH_CREATED',
+        actorName: actor.name,
+        details: { grossAmount: calc.grossAmount, netAmount: calc.netAmount },
+      });
+      saveDB(db);
+      return {
+        item: batch,
+        calculation: calc,
+        reservedObligationIds: calc.includedObligationIds,
+        notice: `Settlement batch SET-${bid} created (offline demo record; no real funds moved).`,
+        blockchainEvent,
+      };
     },
 
     approveSettlementBatch: async (id) => {
@@ -1022,7 +1295,12 @@
       const batch = db.settlementBatches.find((b) => b.batch_id === bid);
       if (!batch) throw new Error('Settlement batch not found.');
       batch.status = 'completed';
-      db.obligations.forEach((o) => { o.status = 'settled'; });
+      db.obligations.forEach((o) => {
+        if (Number(o.reserved_batch_id) === bid) {
+          o.status = 'settled';
+          o.is_settled = true;
+        }
+      });
       const blockchainEvent = appendWorkflowEvent(db, {
         entityType: 'settlement_batch',
         entityId: `SET-${batch.batch_id}`,
